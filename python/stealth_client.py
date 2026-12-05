@@ -28,16 +28,27 @@ if SCRIPT_DIR not in sys.path:
 
 from ksp_protocol import (
     FRAME_HANDSHAKE_FIN,
+    FRAMING_H2_JSON,
+    FRAMING_TLS_RECORD,
+    H2_FRAME_DATA,
+    H2_PREFACE,
     HANDSHAKE_MAGIC,
     KSPProtocolError,
     PADDING_PROFILES,
+    SessionKeys,
     TLS_REC_APPDATA,
     TLS_REC_CCS,
     TLS_REC_HANDSHAKE,
     build_client_hello,
+    build_h2_headers_frame,
+    build_h2_settings_frame,
+    decode_h2_json_body,
     decode_packet,
+    encode_h2_json_packet,
     encode_packet,
+    read_h2_frame_skip_preamble,
     read_tls_record,
+    unpack_h2_frames,
     verify_server_hello_and_derive,
     ws_encode_frame,
     ws_read_message,
@@ -56,6 +67,7 @@ class ClientSettings:
     listen_host: str = "127.0.0.1"
     listen_port: int = 1080
     pool_size: int = 2
+    framing_mode: str = FRAMING_H2_JSON
     padding_mode: str = "adaptive"
     heartbeat_sec: int = 25
     rotate_sec: int = 120
@@ -64,6 +76,42 @@ class ClientSettings:
     cdn_port: int = 443
     ws_path: str = "/"
     log_level: str = "INFO"
+
+
+def _apply_server_fin(keys: SessionKeys, hdr, fin_payload: bytes) -> None:
+    if hdr.frame_type == FRAME_HANDSHAKE_FIN and fin_payload.startswith(HANDSHAKE_MAGIC):
+        _, srv_hb, srv_rot, _ = struct.unpack(">HHHB", fin_payload[4:11])
+        if srv_hb >= 5:
+            keys.heartbeat_sec = min(keys.heartbeat_sec, srv_hb)
+        if srv_rot >= 15:
+            keys.rotate_sec = min(keys.rotate_sec, srv_rot)
+
+
+def _build_client_fin_flight(keys: SessionKeys, cfg: ClientSettings) -> bytes:
+    ccs_out = bytes([TLS_REC_CCS, 0x03, 0x03, 0x00, 0x01, 0x01])
+    fin_payload = HANDSHAKE_MAGIC + os.urandom(32)
+    if cfg.framing_mode == FRAMING_H2_JSON:
+        return (
+            ccs_out
+            + H2_PREFACE
+            + build_h2_settings_frame(ack=False)
+            + build_h2_headers_frame(stream_id=1, is_server=False)
+            + encode_h2_json_packet(
+                keys.send,
+                frame_type=FRAME_HANDSHAKE_FIN,
+                stream_id=0,
+                payload=fin_payload,
+                flags=0,
+            )
+        )
+    return ccs_out + encode_packet(
+        keys.send,
+        frame_type=FRAME_HANDSHAKE_FIN,
+        stream_id=0,
+        payload=fin_payload,
+        flags=0,
+        padding_mode=cfg.padding_mode,
+    )
 
 
 async def dial_ksp2_transport(cfg: ClientSettings, label: str = "ksp2") -> KspMuxTransport:
@@ -111,43 +159,52 @@ async def dial_ksp2_transport(cfg: ClientSettings, label: str = "ksp2") -> KspMu
             if " 101" not in status:
                 raise KSPProtocolError(f"CDN WebSocket upgrade refused: {status}")
 
-        ch_bytes, hs_state = build_client_hello(front_sni, cfg.token)
+        ch_bytes, hs_state = build_client_hello(
+            front_sni, cfg.token, framing_mode=cfg.framing_mode
+        )
         if ws_mode:
             writer.write(ws_encode_frame(ch_bytes, mask=True, opcode=0x82))
             await writer.drain()
             flight = await asyncio.wait_for(
                 ws_read_message(reader, writer, server_side=False), timeout=12.0
             )
-            if not flight:
+            if not flight or len(flight) < 5:
                 raise KSPProtocolError("Empty ServerHello flight over WebSocket")
-            pos = 0
-            records: List[Tuple[bytes, bytes]] = []
-            while pos + 5 <= len(flight):
-                rh = flight[pos : pos + 5]
-                rl = struct.unpack(">H", rh[3:5])[0]
-                rb = flight[pos + 5 : pos + 5 + rl]
-                records.append((rh, rb))
-                pos += 5 + rl
-            if not records or records[0][0][0] != TLS_REC_HANDSHAKE:
+            sh_hdr = flight[:5]
+            sh_len = struct.unpack(">H", sh_hdr[3:5])[0]
+            if sh_hdr[0] != TLS_REC_HANDSHAKE or 5 + sh_len > len(flight):
                 raise KSPProtocolError("Malformed ServerHello flight")
+            sh_rec_bytes = flight[: 5 + sh_len]
             keys = verify_server_hello_and_derive(
                 hs_state,
-                records[0][0] + records[0][1],
+                sh_rec_bytes,
                 padding_mode=cfg.padding_mode,
                 heartbeat_sec=cfg.heartbeat_sec,
                 rotate_sec=cfg.rotate_sec,
             )
-            for rh, rb in records[1:]:
-                if rh[0] == TLS_REC_CCS:
-                    continue
-                if rh[0] == TLS_REC_APPDATA:
-                    hdr, fin_payload = decode_packet(keys.recv, rh, rb)
-                    if hdr.frame_type == FRAME_HANDSHAKE_FIN and fin_payload.startswith(HANDSHAKE_MAGIC):
-                        _, srv_hb, srv_rot, _ = struct.unpack(">HHHB", fin_payload[4:11])
-                        if srv_hb >= 5:
-                            keys.heartbeat_sec = min(keys.heartbeat_sec, srv_hb)
-                        if srv_rot >= 15:
-                            keys.rotate_sec = min(keys.rotate_sec, srv_rot)
+            tail = flight[5 + sh_len :]
+            if cfg.framing_mode == FRAMING_H2_JSON:
+                for ftype, _flags, _sid, body in unpack_h2_frames(tail):
+                    if ftype == H2_FRAME_DATA:
+                        hdr, fin_payload = decode_h2_json_body(keys.recv, body)
+                        _apply_server_fin(keys, hdr, fin_payload)
+                        break
+            else:
+                pos = 0
+                while pos + 5 <= len(tail):
+                    rh = tail[pos : pos + 5]
+                    rl = struct.unpack(">H", rh[3:5])[0]
+                    rb = tail[pos + 5 : pos + 5 + rl]
+                    pos += 5 + rl
+                    if rh[0] == TLS_REC_CCS:
+                        continue
+                    if rh[0] == TLS_REC_APPDATA:
+                        hdr, fin_payload = decode_packet(keys.recv, rh, rb)
+                        _apply_server_fin(keys, hdr, fin_payload)
+            writer.write(
+                ws_encode_frame(_build_client_fin_flight(keys, cfg), mask=True, opcode=0x82)
+            )
+            await writer.drain()
         else:
             writer.write(ch_bytes)
             await writer.drain()
@@ -164,35 +221,34 @@ async def dial_ksp2_transport(cfg: ClientSettings, label: str = "ksp2") -> KspMu
                 rotate_sec=cfg.rotate_sec,
             )
 
-            # Read Server CCS (0x14) and/or HANDSHAKE_FIN (0x17)
-            for _ in range(3):
-                nxt = await asyncio.wait_for(read_tls_record(reader), timeout=12.0)
-                if nxt is None:
-                    raise KSPProtocolError("EOF during TLS 1.3 handshake completion")
-                rh, rb = nxt
-                if rh[0] == TLS_REC_CCS:
-                    continue
-                if rh[0] == TLS_REC_APPDATA:
-                    hdr, fin_payload = decode_packet(keys.recv, rh, rb)
-                    if hdr.frame_type == FRAME_HANDSHAKE_FIN and fin_payload.startswith(HANDSHAKE_MAGIC):
-                        _, srv_hb, srv_rot, _ = struct.unpack(">HHHB", fin_payload[4:11])
-                        if srv_hb >= 5:
-                            keys.heartbeat_sec = min(keys.heartbeat_sec, srv_hb)
-                        if srv_rot >= 15:
-                            keys.rotate_sec = min(keys.rotate_sec, srv_rot)
-                    break
+            if cfg.framing_mode == FRAMING_H2_JSON:
+                for _ in range(8):
+                    nxt = await asyncio.wait_for(
+                        read_h2_frame_skip_preamble(reader), timeout=12.0
+                    )
+                    if nxt is None:
+                        raise KSPProtocolError("EOF during HTTP/2 handshake completion")
+                    ftype, _flags, _sid, body = nxt
+                    if ftype == H2_FRAME_DATA:
+                        hdr, fin_payload = decode_h2_json_body(keys.recv, body)
+                        _apply_server_fin(keys, hdr, fin_payload)
+                        break
+            else:
+                # Read Server CCS (0x14) and/or HANDSHAKE_FIN (0x17)
+                for _ in range(3):
+                    nxt = await asyncio.wait_for(read_tls_record(reader), timeout=12.0)
+                    if nxt is None:
+                        raise KSPProtocolError("EOF during TLS 1.3 handshake completion")
+                    rh, rb = nxt
+                    if rh[0] == TLS_REC_CCS:
+                        continue
+                    if rh[0] == TLS_REC_APPDATA:
+                        hdr, fin_payload = decode_packet(keys.recv, rh, rb)
+                        _apply_server_fin(keys, hdr, fin_payload)
+                        break
 
-            # Mirror TLS 1.3 Client Finished flight (CCS + HANDSHAKE_FIN)
-            ccs_out = bytes([TLS_REC_CCS, 0x03, 0x03, 0x00, 0x01, 0x01])
-            fin_out = encode_packet(
-                keys.send,
-                frame_type=FRAME_HANDSHAKE_FIN,
-                stream_id=0,
-                payload=HANDSHAKE_MAGIC + os.urandom(32),
-                flags=0,
-                padding_mode=cfg.padding_mode,
-            )
-            writer.write(ccs_out + fin_out)
+            # Mirror TLS 1.3 Client Finished flight (+ HTTP/2 preface/headers in h2_json mode)
+            writer.write(_build_client_fin_flight(keys, cfg))
             await writer.drain()
 
         return KspMuxTransport(
@@ -237,7 +293,11 @@ class KspMuxPool:
             if old_task is not None and not old_task.done():
                 old_task.cancel()
             self._bg_tasks[idx] = asyncio.create_task(t.run())
-            LOGGER.info("Slot mux-%d connected via KSP-v2 TLS 1.3 mimicry", idx)
+            LOGGER.info(
+                "Slot mux-%d connected via KSP-v2 TLS 1.3 mimicry (%s)",
+                idx,
+                self.cfg.framing_mode,
+            )
             return t
 
     async def open_stream(self):
@@ -289,12 +349,13 @@ class StealthAsyncClient:
         )
         port = self._server.sockets[0].getsockname()[1]
         LOGGER.info(
-            "KSP-v2 client SOCKS5 listening on %s:%d -> %s:%d (SNI=%s)",
+            "KSP-v2 client SOCKS5 listening on %s:%d -> %s:%d (SNI=%s, framing=%s)",
             self.cfg.listen_host,
             port,
             self.cfg.server_host,
             self.cfg.server_port,
             self.cfg.sni,
+            self.cfg.framing_mode,
         )
         return port
 
@@ -365,6 +426,12 @@ def parse_args() -> ClientSettings:
     p.add_argument("--token", required=True, help="Shared secret token matching server")
     p.add_argument("--listen", default="127.0.0.1:1080", help="Local SOCKS5 bind host:port")
     p.add_argument("--pool-size", type=int, default=2)
+    p.add_argument(
+        "--framing",
+        choices=[FRAMING_H2_JSON, FRAMING_TLS_RECORD],
+        default=FRAMING_H2_JSON,
+        help="Transport encapsulation mode (default h2_json for low-entropy DPI evasion)",
+    )
     p.add_argument("--padding-mode", choices=list(PADDING_PROFILES.keys()), default="adaptive")
     p.add_argument("--heartbeat-sec", type=int, default=25)
     p.add_argument("--rotate-sec", type=int, default=120)
@@ -383,6 +450,7 @@ def parse_args() -> ClientSettings:
         listen_host=lhost,
         listen_port=int(lport),
         pool_size=args.pool_size,
+        framing_mode=args.framing,
         padding_mode=args.padding_mode,
         heartbeat_sec=args.heartbeat_sec,
         rotate_sec=args.rotate_sec,

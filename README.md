@@ -3,10 +3,11 @@
 ## STEALTH v2 (KSP-v2 — Recommended)
 
 High-concurrency Python `asyncio` server ([`python/stealth_server.py`](python/stealth_server.py)) + matching CLI client ([`python/stealth_client.py`](python/stealth_client.py)) implementing:
-- **TLS 1.3 Mimicry Handshake**: `0x16` ClientHello / ServerHello with X25519 ECDH + PSK HMAC-SHA256 authentication & anti-replay cache
+- **TLS 1.3 Mimicry Handshake**: `0x16` ClientHello / ServerHello with X25519 ECDH + PSK HMAC-SHA256 authentication, per-session wire mode negotiation, & anti-replay cache
+- **Fake HTTP/2 JSON Low-Entropy Mode (`h2_json`, Default)**: wraps ChaCha20-Poly1305 encrypted payloads inside HTTP/2 `DATA` JSON telemetry envelopes with **Dynamic Packet Padding randomized strictly between 400 and 1400 bytes**, lowering wire entropy `< 6.0` bits/byte while remaining backwards-compatible with `tls_record` mode
 - **ChaCha20-Poly1305 AEAD** + **CRC-32 Dynamic Header**
 - **Dynamic Masking Layer**: 9–40 random bytes prepended per packet + keyed HMAC header XOR mask + periodic per-direction **Masking Key Rotation** (`FRAME_KEY_ROTATE`)
-- **Adaptive Padding**: shapes small packets toward HTTPS web sizes and keeps bulk 16 KB throughput near wire speed
+- **Adaptive Padding**: shapes small packets toward HTTPS web sizes and keeps bulk throughput near wire speed
 - **Multiplexing & Jittered Heartbeat**: multiple streams over persistent TCP/WebSocket connections
 - **Active Probe Resistance**: forwards non-authenticated TLS/HTTP probes transparently to genuine HTTPS decoy (e.g., `www.google.com:443`)
 

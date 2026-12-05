@@ -14,9 +14,11 @@ import random
 import socket
 import struct
 import time
-from typing import Awaitable, Callable, Dict, Optional
+from collections import deque
+from typing import Awaitable, Callable, Deque, Dict, Optional
 
 from ksp_protocol import (
+    DynamicHeader,
     FLAG_ACK,
     FRAME_CLOSE,
     FRAME_COVER,
@@ -25,14 +27,24 @@ from ksp_protocol import (
     FRAME_HEARTBEAT,
     FRAME_KEY_ROTATE,
     FRAME_OPEN,
+    FRAMING_H2_JSON,
+    H2_FRAME_DATA,
+    H2_FRAME_HEADERS,
+    H2_FRAME_PING,
+    H2_FRAME_SETTINGS,
+    H2_FRAME_WINDOW_UPDATE,
     KSPProtocolError,
-    MAX_PAYLOAD_LEN,
     SessionKeys,
     TLS_REC_APPDATA,
     TLS_REC_CCS,
+    decode_h2_json_body,
     decode_packet,
+    encode_h2_json_packet,
     encode_packet,
+    read_h2_frame,
+    read_h2_frame_skip_preamble,
     read_tls_record,
+    unpack_h2_frames,
     ws_encode_frame,
     ws_read_message,
 )
@@ -129,11 +141,12 @@ class KspMuxStream:
     async def write(self, data: bytes) -> None:
         if self._local_closed or not data:
             return
+        max_chunk = self._transport.keys.max_chunk_len
         view = memoryview(data)
         offset = 0
         total = len(view)
         while offset < total:
-            end = min(total, offset + MAX_PAYLOAD_LEN)
+            end = min(total, offset + max_chunk)
             await self._transport.send_frame(FRAME_DATA, self.stream_id, bytes(view[offset:end]))
             offset = end
 
@@ -173,6 +186,9 @@ class KspMuxTransport:
         self._next_stream_id = 2 if is_server else 1
         self._closed = False
         self._tasks: set[asyncio.Task[None]] = set()
+        self._h2_started = False
+        self._ws_h2_queue: Deque[tuple[int, int, int, bytes]] = deque()
+        self._ws_rec_queue: Deque[tuple[bytes, bytes]] = deque()
 
         now = time.monotonic()
         self._last_rx = now
@@ -242,29 +258,45 @@ class KspMuxTransport:
             ):
                 await self._emit_key_rotate_locked()
 
-            wire = encode_packet(
+            wire = self._encode_frame(
+                frame_type=frame_type,
+                stream_id=stream_id,
+                payload=payload,
+                flags=flags,
+            )
+            await self._write_wire_locked(wire)
+            self._last_tx = time.monotonic()
+
+    def _encode_frame(
+        self, frame_type: int, stream_id: int, payload: bytes, flags: int = 0
+    ) -> bytes:
+        if self.keys.framing_mode == FRAMING_H2_JSON:
+            return encode_h2_json_packet(
                 self.keys.send,
                 frame_type=frame_type,
                 stream_id=stream_id,
                 payload=payload,
                 flags=flags,
-                padding_mode=self.keys.padding_mode,
             )
-            await self._write_wire_locked(wire)
-            self._last_tx = time.monotonic()
+        return encode_packet(
+            self.keys.send,
+            frame_type=frame_type,
+            stream_id=stream_id,
+            payload=payload,
+            flags=flags,
+            padding_mode=self.keys.padding_mode,
+        )
 
     async def _emit_key_rotate_locked(self) -> None:
         """Must be called with self._write_lock held so rotation cannot race with frames."""
         rot_seed = os.urandom(32)
         next_epoch = (self.keys.send.epoch + 1) & 0xFFFFFFFF
         rot_payload = rot_seed + struct.pack(">I", next_epoch)
-        wire = encode_packet(
-            self.keys.send,
+        wire = self._encode_frame(
             frame_type=FRAME_KEY_ROTATE,
             stream_id=0,
             payload=rot_payload,
             flags=0,
-            padding_mode=self.keys.padding_mode,
         )
         await self._write_wire_locked(wire)
         self.keys.send.rotate(rot_seed, expected_next_epoch=next_epoch)
@@ -325,19 +357,86 @@ class KspMuxTransport:
 
     async def _read_next_record(self) -> Optional[tuple[bytes, bytes]]:
         if self.ws_mode:
-            msg = await ws_read_message(
-                self.reader, self.writer, server_side=self.is_server
-            )
-            if msg is None:
-                return None
-            if len(msg) < 5:
-                raise KSPProtocolError("Short KSP record inside WebSocket frame")
-            hdr = msg[:5]
-            rec_len = struct.unpack(">H", hdr[3:5])[0]
-            if len(msg) != 5 + rec_len:
-                raise KSPProtocolError("Mismatched TLS record length inside WebSocket")
-            return hdr, msg[5:]
+            while not self._ws_rec_queue:
+                msg = await ws_read_message(
+                    self.reader, self.writer, server_side=self.is_server
+                )
+                if msg is None:
+                    return None
+                pos = 0
+                n = len(msg)
+                while pos + 5 <= n:
+                    hdr = msg[pos : pos + 5]
+                    rec_len = struct.unpack(">H", hdr[3:5])[0]
+                    if pos + 5 + rec_len > n:
+                        raise KSPProtocolError("Mismatched TLS record length inside WebSocket")
+                    self._ws_rec_queue.append((hdr, msg[pos + 5 : pos + 5 + rec_len]))
+                    pos += 5 + rec_len
+                if pos != n or not self._ws_rec_queue:
+                    raise KSPProtocolError("Short KSP record inside WebSocket frame")
+            return self._ws_rec_queue.popleft()
         return await read_tls_record(self.reader)
+
+    async def _read_next_h2_frame(self) -> Optional[tuple[int, int, int, bytes]]:
+        if self.ws_mode:
+            while not self._ws_h2_queue:
+                msg = await ws_read_message(
+                    self.reader, self.writer, server_side=self.is_server
+                )
+                if msg is None:
+                    return None
+                self._ws_h2_queue.extend(unpack_h2_frames(msg))
+            return self._ws_h2_queue.popleft()
+        if not self._h2_started:
+            self._h2_started = True
+            return await read_h2_frame_skip_preamble(self.reader)
+        return await read_h2_frame(self.reader)
+
+    async def _read_next_packet(self) -> Optional[tuple[DynamicHeader, bytes]]:
+        if self.keys.framing_mode == FRAMING_H2_JSON:
+            while not self._closed:
+                frame = await self._read_next_h2_frame()
+                if frame is None:
+                    return None
+                ftype, flags, _sid, body = frame
+                if ftype in (
+                    H2_FRAME_SETTINGS,
+                    H2_FRAME_HEADERS,
+                    H2_FRAME_WINDOW_UPDATE,
+                    0x02,  # PRIORITY
+                ):
+                    continue
+                if ftype == H2_FRAME_PING:
+                    if not (flags & 0x01) and len(body) == 8:
+                        ping_ack = (
+                            struct.pack(">I", 8)[1:]
+                            + bytes([H2_FRAME_PING, 0x01])
+                            + struct.pack(">I", 0)
+                            + body
+                        )
+                        async with self._write_lock:
+                            if not self._closed:
+                                await self._write_wire_locked(ping_ack)
+                    continue
+                if ftype == 0x07:  # GOAWAY
+                    return None
+                if ftype != H2_FRAME_DATA:
+                    raise KSPProtocolError(f"Unexpected HTTP/2 stealth frame type {ftype:#x}")
+                return decode_h2_json_body(self.keys.recv, body)
+            return None
+
+        while not self._closed:
+            rec = await self._read_next_record()
+            if rec is None:
+                return None
+            tls_hdr, body = rec
+            rec_type = tls_hdr[0]
+            if rec_type == TLS_REC_CCS:
+                continue
+            if rec_type != TLS_REC_APPDATA:
+                raise KSPProtocolError(f"Unexpected TLS record type {rec_type:#x}")
+            return decode_packet(self.keys.recv, tls_hdr, body)
+        return None
 
     async def run(self) -> None:
         """Run receive loop and maintenance loop until EOF or protocol error."""
@@ -347,17 +446,10 @@ class KspMuxTransport:
 
         try:
             while not self._closed:
-                rec = await self._read_next_record()
-                if rec is None:
+                pkt = await self._read_next_packet()
+                if pkt is None:
                     break
-                tls_hdr, body = rec
-                rec_type = tls_hdr[0]
-                if rec_type == TLS_REC_CCS:
-                    continue
-                if rec_type != TLS_REC_APPDATA:
-                    raise KSPProtocolError(f"Unexpected TLS record type {rec_type:#x}")
-
-                hdr, payload = decode_packet(self.keys.recv, tls_hdr, body)
+                hdr, payload = pkt
                 self._last_rx = time.monotonic()
 
                 if hdr.frame_type == FRAME_DATA:

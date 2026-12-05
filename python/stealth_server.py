@@ -610,9 +610,10 @@ class StealthAsyncServer:
                 writer.write(flight)
                 await writer.drain()
                 LOGGER.info(
-                    "[%s] Authenticated KSP-v2 session (SNI=%s, pad=%s)",
+                    "[%s] Authenticated KSP-v2 session (SNI=%s, framing=%s, pad=%s)",
                     peer,
                     info.sni or "-",
+                    keys.framing_mode,
                     self.cfg.padding_mode,
                 )
 

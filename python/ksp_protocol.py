@@ -19,12 +19,14 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
+import math
 import os
 import random
 import struct
 import time
 import zlib
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
@@ -70,6 +72,42 @@ MAX_RECORD_LEN = 18432
 MAX_CLOCK_SKEW_SEC = 180
 ROTATE_MAX_PACKETS = 4096
 ROTATE_MAX_BYTES = 16 * 1024 * 1024
+
+# Framing modes:
+# - "h2_json": TLS 1.3 handshake -> fake HTTP/2 JSON stream encapsulating
+#   ChaCha20-Poly1305 with 400..1400B dynamic padding to defeat entropy DPI.
+# - "tls_record": TLS 1.3 ApplicationData records (maximum raw throughput).
+FRAMING_H2_JSON = "h2_json"
+FRAMING_TLS_RECORD = "tls_record"
+WIRE_MODE_TLS_RECORD = 0x00
+WIRE_MODE_H2_JSON = 0x01
+
+H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+H2_FRAME_DATA = 0x00
+H2_FRAME_HEADERS = 0x01
+H2_FRAME_SETTINGS = 0x04
+H2_FRAME_PING = 0x06
+H2_FRAME_WINDOW_UPDATE = 0x08
+
+H2_MIN_PACKET_LEN = 400
+H2_MAX_PACKET_LEN = 1400
+H2_MAX_CHUNK_LEN = 480
+
+_H2_OPS = {
+    FRAME_OPEN: "stream_open",
+    FRAME_CLOSE: "stream_close",
+    FRAME_HEARTBEAT: "hb_keepalive",
+    FRAME_KEY_ROTATE: "session_rekey",
+    FRAME_COVER: "metric_beacon",
+    FRAME_HANDSHAKE_FIN: "session_ready",
+}
+_H2_DATA_OPS = ("sync_chunk", "telemetry_batch", "rpc_payload", "cdn_segment")
+_H2_META_FRAGMENTS = (
+    "state=ok;edge=sg;tier=1;mode=h2;ack=1;qos=1;",
+    "state=ok;pool=01;mode=h2;node=01;ack=1;v=2;",
+    "cache=ok;edge=sg;mode=h2;state=ok;tier=1;ok=1;",
+    "health=1;mode=h2;edge=sg;state=ok;pool=01;ok=1;",
+)
 
 PADDING_PROFILES = {
     "adaptive": 0,
@@ -226,9 +264,14 @@ class SessionKeys:
 
     send: DirectionKeys
     recv: DirectionKeys
+    framing_mode: str = FRAMING_H2_JSON
     padding_mode: str = "adaptive"
     heartbeat_sec: int = 25
     rotate_sec: int = 120
+
+    @property
+    def max_chunk_len(self) -> int:
+        return H2_MAX_CHUNK_LEN if self.framing_mode == FRAMING_H2_JSON else MAX_PAYLOAD_LEN
 
 
 def derive_session_keys(
@@ -237,6 +280,7 @@ def derive_session_keys(
     client_random: bytes,
     server_random: bytes,
     is_server: bool,
+    framing_mode: str = FRAMING_H2_JSON,
     padding_mode: str = "adaptive",
     heartbeat_sec: int = 25,
     rotate_sec: int = 120,
@@ -263,6 +307,7 @@ def derive_session_keys(
         return SessionKeys(
             send=s2c,
             recv=c2s,
+            framing_mode=framing_mode,
             padding_mode=padding_mode,
             heartbeat_sec=heartbeat_sec,
             rotate_sec=rotate_sec,
@@ -270,6 +315,7 @@ def derive_session_keys(
     return SessionKeys(
         send=c2s,
         recv=s2c,
+        framing_mode=framing_mode,
         padding_mode=padding_mode,
         heartbeat_sec=heartbeat_sec,
         rotate_sec=rotate_sec,
@@ -395,10 +441,10 @@ class DynamicHeader:
         )
 
 
-def apply_mask(mask_key: bytes, clear_header: bytes) -> Tuple[bytes, bytes]:
+def apply_mask(mask_key: bytes, clear_header: bytes, max_extra_bits: int = 0x1F) -> Tuple[bytes, bytes]:
     """Prepend random dynamic mask prefix and XOR-mask the 20-byte header."""
     mask_salt = os.urandom(8)
-    extra_len = os.urandom(1)[0] & 0x1F  # 0..31 random extra noise bytes
+    extra_len = os.urandom(1)[0] & max_extra_bits  # 0..31 (tls) or 0..15 (h2_json)
     noise_bits = os.urandom(1)[0] & 0xE0
     mask_stream = hmac.new(mask_key, mask_salt, hashlib.sha256).digest()
     hdr_mask = hmac.new(mask_key, mask_salt + b"hdr", hashlib.sha256).digest()[:DYNAMIC_HEADER_LEN]
@@ -504,6 +550,220 @@ def decode_packet(keys: DirectionKeys, tls_hdr: bytes, frame_body: bytes) -> Tup
 
 
 # ---------------------------------------------------------------------------
+# HTTP/2 JSON Low-Entropy Wrapper (400..1400B Dynamic Packet Padding)
+# ---------------------------------------------------------------------------
+
+def shannon_entropy(data: bytes) -> float:
+    """Compute Shannon entropy in bits/byte (0.0 .. 8.0) for stealth diagnostics."""
+    if not data:
+        return 0.0
+    n = len(data)
+    counts = Counter(data)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _low_entropy_ascii_pad(length: int) -> bytes:
+    """Generate low-entropy structured ASCII telemetry filler of exact byte length."""
+    if length <= 0:
+        return b""
+    out = bytearray()
+    while len(out) < length:
+        frag = random.choice(_H2_META_FRAGMENTS)
+        out.extend(frag.encode("ascii"))
+    return bytes(out[:length])
+
+
+def build_h2_settings_frame(ack: bool = False) -> bytes:
+    """Build a 9-byte HTTP/2 SETTINGS frame (realistic client/server preface flight)."""
+    if ack:
+        return struct.pack(">I", 0)[1:] + bytes([H2_FRAME_SETTINGS, 0x01]) + struct.pack(">I", 0)
+    settings = struct.pack(">HIHI", 0x0002, 0, 0x0003, 100)  # ENABLE_PUSH=0, MAX_CONCURRENT=100
+    return struct.pack(">I", len(settings))[1:] + bytes([H2_FRAME_SETTINGS, 0x00]) + struct.pack(">I", 0) + settings
+
+
+def build_h2_headers_frame(stream_id: int = 1, is_server: bool = False) -> bytes:
+    """Build an authentic-looking HTTP/2 HEADERS frame (no Huffman compression, low entropy)."""
+    body = (
+        b"HTTP/2 200 OK;content-type=application/json;server=cloudflare;cache-control=no-store"
+        if is_server
+        else b"POST /api/v2/telemetry/stream HTTP/2;content-type=application/json;accept=application/json"
+    )
+    return (
+        struct.pack(">I", len(body))[1:]
+        + bytes([H2_FRAME_HEADERS, 0x04])  # END_HEADERS
+        + struct.pack(">I", stream_id & 0x7FFFFFFF)
+        + body
+    )
+
+
+def encode_h2_json_packet(
+    keys: DirectionKeys,
+    frame_type: int,
+    stream_id: int = 0,
+    payload: bytes = b"",
+    flags: int = 0,
+) -> bytes:
+    """Wrap ChaCha20-Poly1305 encrypted payload inside an HTTP/2 DATA JSON frame
+    with low-entropy Dynamic Packet Padding randomized strictly to 400..1400 bytes."""
+    if len(payload) > H2_MAX_CHUNK_LEN:
+        raise ValueError(f"H2-JSON payload exceeds {H2_MAX_CHUNK_LEN} bytes: {len(payload)}")
+
+    inner_pad = random.randint(0, 12)
+    clear_header = DynamicHeader.pack(
+        frame_type=frame_type,
+        flags=flags,
+        epoch=keys.epoch,
+        stream_id=stream_id,
+        seq=keys.seq,
+        payload_len=len(payload),
+        pad_len=inner_pad,
+    )
+    mask_prefix, masked_header = apply_mask(keys.mask_key, clear_header, max_extra_bits=0x0F)
+    inner_len = len(mask_prefix) + DYNAMIC_HEADER_LEN + len(payload) + inner_pad + AEAD_TAG_LEN
+    synthetic_hdr = bytes([TLS_REC_APPDATA]) + TLS_VER_12 + struct.pack(">H", inner_len)
+
+    plaintext = payload + (os.urandom(inner_pad) if inner_pad > 0 else b"")
+    nonce = keys.build_nonce()
+    ciphertext = keys.cipher.encrypt(nonce, plaintext, synthetic_hdr + clear_header)
+
+    keys.seq = (keys.seq + 1) & 0xFFFFFFFF
+    keys.packets_in_epoch += 1
+    keys.bytes_in_epoch += len(payload)
+
+    inner_frame = mask_prefix + masked_header + ciphertext
+    ct_b64 = base64.b64encode(inner_frame).decode("ascii")
+
+    h2_stream = ((stream_id & 0x3FFFFFFF) * 2 + 1) if stream_id > 0 else 1
+    op_name = _H2_OPS.get(frame_type, random.choice(_H2_DATA_OPS))
+    ts_ms = int(time.time() * 1000)
+
+    prefix = f'{{"v":2,"op":"{op_name}","ts":{ts_ms},"ch":{h2_stream},"ct":"{ct_b64}","meta":"'.encode("ascii")
+    suffix = b'"}'
+
+    base_total = 9 + len(prefix) + len(suffix)
+    min_target = max(H2_MIN_PACKET_LEN, base_total)
+    max_target = max(min_target, H2_MAX_PACKET_LEN)
+    target_len = random.randint(min_target, max_target)
+    pad_needed = target_len - base_total
+
+    json_body = prefix + _low_entropy_ascii_pad(pad_needed) + suffix
+    h2_hdr = (
+        struct.pack(">I", len(json_body))[1:]
+        + bytes([H2_FRAME_DATA, 0x00])
+        + struct.pack(">I", h2_stream & 0x7FFFFFFF)
+    )
+    return h2_hdr + json_body
+
+
+def decode_h2_json_body(keys: DirectionKeys, json_body: bytes) -> Tuple[DynamicHeader, bytes]:
+    """Strip outer JSON padding envelope, decode Base64, strip mask, and AEAD-decrypt."""
+    try:
+        obj = json.loads(json_body.decode("utf-8"))
+        ct_b64 = obj["ct"]
+        inner_frame = base64.b64decode(ct_b64, validate=True)
+    except Exception as exc:
+        raise IntegrityError("Malformed H2-JSON stealth payload") from exc
+
+    synthetic_hdr = bytes([TLS_REC_APPDATA]) + TLS_VER_12 + struct.pack(">H", len(inner_frame))
+    return decode_packet(keys, synthetic_hdr, inner_frame)
+
+
+async def _finish_h2_frame(
+    reader: asyncio.StreamReader, hdr: bytes
+) -> Tuple[int, int, int, bytes]:
+    length = int.from_bytes(hdr[0:3], "big")
+    ftype = hdr[3]
+    flags = hdr[4]
+    sid = struct.unpack(">I", hdr[5:9])[0] & 0x7FFFFFFF
+    if length > 65536:
+        raise KSPProtocolError(f"Oversized HTTP/2 stealth frame: {length}")
+    try:
+        body = await reader.readexactly(length) if length > 0 else b""
+    except asyncio.IncompleteReadError as exc:
+        raise KSPProtocolError("Truncated HTTP/2 frame body") from exc
+    return ftype, flags, sid, body
+
+
+async def read_h2_frame(reader: asyncio.StreamReader) -> Optional[Tuple[int, int, int, bytes]]:
+    """Read one 9-byte HTTP/2 frame header + payload. Return None on clean EOF."""
+    try:
+        hdr = await reader.readexactly(9)
+    except asyncio.IncompleteReadError as exc:
+        if len(exc.partial) == 0:
+            return None
+        raise KSPProtocolError("Truncated HTTP/2 frame header") from exc
+    return await _finish_h2_frame(reader, hdr)
+
+
+async def read_h2_frame_skip_preamble(
+    reader: asyncio.StreamReader,
+) -> Optional[Tuple[int, int, int, bytes]]:
+    """Read first HTTP/2 frame after skipping optional TLS CCS records and H2 preface."""
+    while True:
+        try:
+            b0 = await reader.readexactly(1)
+        except asyncio.IncompleteReadError:
+            return None
+
+        first = b0[0]
+        if first == TLS_REC_CCS:
+            try:
+                hdr_rest = await reader.readexactly(4)
+                rlen = struct.unpack(">H", hdr_rest[2:4])[0]
+                if rlen > 256:
+                    raise KSPProtocolError(f"Oversized leading CCS record: {rlen}")
+                if rlen > 0:
+                    await reader.readexactly(rlen)
+            except asyncio.IncompleteReadError as exc:
+                raise KSPProtocolError("Truncated TLS CCS record before HTTP/2 stream") from exc
+            continue
+
+        if first == 0x50:  # 'P' of "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+            try:
+                rest = await reader.readexactly(len(H2_PREFACE) - 1)
+            except asyncio.IncompleteReadError as exc:
+                raise KSPProtocolError("Truncated HTTP/2 client preface") from exc
+            if b"P" + rest != H2_PREFACE:
+                raise KSPProtocolError("Invalid HTTP/2 connection preface")
+            continue
+
+        try:
+            hdr_rest = await reader.readexactly(8)
+        except asyncio.IncompleteReadError as exc:
+            raise KSPProtocolError("Truncated HTTP/2 frame header") from exc
+        return await _finish_h2_frame(reader, b0 + hdr_rest)
+
+
+def unpack_h2_frames(data: bytes) -> list[Tuple[int, int, int, bytes]]:
+    """Unpack HTTP/2 frames from a discrete buffer, stripping optional leading CCS/preface."""
+    pos = 0
+    n = len(data)
+    while pos < n:
+        if data[pos] == TLS_REC_CCS and pos + 5 <= n:
+            rlen = struct.unpack(">H", data[pos + 3 : pos + 5])[0]
+            pos += 5 + rlen
+            continue
+        if data[pos:].startswith(H2_PREFACE):
+            pos += len(H2_PREFACE)
+            continue
+        break
+    frames: list[Tuple[int, int, int, bytes]] = []
+    while pos + 9 <= n:
+        length = int.from_bytes(data[pos : pos + 3], "big")
+        ftype = data[pos + 3]
+        flags = data[pos + 4]
+        sid = struct.unpack(">I", data[pos + 5 : pos + 9])[0] & 0x7FFFFFFF
+        pos += 9
+        if length > 65536 or pos + length > n:
+            raise KSPProtocolError(f"Malformed H2 frame inside buffer: len={length}")
+        frames.append((ftype, flags, sid, data[pos : pos + length]))
+        pos += length
+    if pos != n:
+        raise KSPProtocolError("Trailing partial bytes after HTTP/2 frame buffer")
+    return frames
+
+
+# ---------------------------------------------------------------------------
 # TLS 1.3 ClientHello / ServerHello Mimicry Codec
 # ---------------------------------------------------------------------------
 
@@ -522,13 +782,16 @@ class ClientHandshakeState:
     client_random: bytes
     session_id: bytes
     auth_key: bytes
+    framing_mode: str = FRAMING_H2_JSON
 
 
 def _encode_ext(ext_type: int, body: bytes) -> bytes:
     return struct.pack(">HH", ext_type, len(body)) + body
 
 
-def build_client_hello(sni: str, token: str) -> Tuple[bytes, ClientHandshakeState]:
+def build_client_hello(
+    sni: str, token: str, framing_mode: str = FRAMING_H2_JSON
+) -> Tuple[bytes, ClientHandshakeState]:
     """Build an authentic-looking TLS 1.3 ClientHello carrying X25519 + HMAC auth proof."""
     auth_key = token_to_auth_key(token)
     priv = x25519.X25519PrivateKey.generate()
@@ -537,7 +800,10 @@ def build_client_hello(sni: str, token: str) -> Tuple[bytes, ClientHandshakeStat
         format=serialization.PublicFormat.Raw,
     )
     client_random = os.urandom(32)
-    ts_bytes = struct.pack(">Q", int(time.time()))
+    eff_mode = FRAMING_H2_JSON if framing_mode == FRAMING_H2_JSON else FRAMING_TLS_RECORD
+    mode_byte = WIRE_MODE_H2_JSON if eff_mode == FRAMING_H2_JSON else WIRE_MODE_TLS_RECORD
+    ts_56 = int(time.time()) & 0x00FFFFFFFFFFFFFF
+    ts_bytes = bytes([mode_byte]) + ts_56.to_bytes(7, "big")
     ts_mask = hmac.new(auth_key, b"ksp2-ch-ts" + client_random, hashlib.sha256).digest()[:8]
     masked_ts = xor_bytes(ts_bytes, ts_mask)
     ch_mac = hmac.new(
@@ -592,6 +858,7 @@ def build_client_hello(sni: str, token: str) -> Tuple[bytes, ClientHandshakeStat
         client_random=client_random,
         session_id=session_id,
         auth_key=auth_key,
+        framing_mode=eff_mode,
     )
 
 
@@ -696,7 +963,11 @@ def verify_client_hello_and_build_server_flight(
     ch_mac = info.session_id[8:]
     ts_mask = hmac.new(auth_key, b"ksp2-ch-ts" + info.client_random, hashlib.sha256).digest()[:8]
     ts_bytes = xor_bytes(masked_ts, ts_mask)
-    ts_sec = struct.unpack(">Q", ts_bytes)[0]
+    mode_byte = ts_bytes[0]
+    if mode_byte not in (WIRE_MODE_TLS_RECORD, WIRE_MODE_H2_JSON):
+        return None
+    framing_mode = FRAMING_H2_JSON if mode_byte == WIRE_MODE_H2_JSON else FRAMING_TLS_RECORD
+    ts_sec = int.from_bytes(ts_bytes[1:8], "big")
 
     now = int(time.time())
     if abs(now - ts_sec) > MAX_CLOCK_SKEW_SEC:
@@ -757,6 +1028,7 @@ def verify_client_hello_and_build_server_flight(
         client_random=info.client_random,
         server_random=server_random,
         is_server=True,
+        framing_mode=framing_mode,
         padding_mode=padding_mode,
         heartbeat_sec=heartbeat_sec,
         rotate_sec=rotate_sec,
@@ -766,8 +1038,22 @@ def verify_client_hello_and_build_server_flight(
     hs_fin_payload = (
         HANDSHAKE_MAGIC
         + struct.pack(">HHHB", 0x0001, heartbeat_sec, rotate_sec, pad_profile_id)
-        + os.urandom(random.randint(64, 224))
+        + os.urandom(random.randint(32, 96))
     )
+    if framing_mode == FRAMING_H2_JSON:
+        h2_flight = (
+            build_h2_settings_frame(ack=False)
+            + build_h2_headers_frame(stream_id=1, is_server=True)
+            + encode_h2_json_packet(
+                keys.send,
+                frame_type=FRAME_HANDSHAKE_FIN,
+                stream_id=0,
+                payload=hs_fin_payload,
+                flags=FLAG_ACK,
+            )
+        )
+        return sh_rec + ccs_rec + h2_flight, keys
+
     fin_rec = encode_packet(
         keys.send,
         frame_type=FRAME_HANDSHAKE_FIN,
@@ -845,6 +1131,7 @@ def verify_server_hello_and_derive(
         client_random=state.client_random,
         server_random=server_random,
         is_server=False,
+        framing_mode=state.framing_mode,
         padding_mode=padding_mode,
         heartbeat_sec=heartbeat_sec,
         rotate_sec=rotate_sec,

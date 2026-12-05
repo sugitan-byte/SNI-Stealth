@@ -29,6 +29,13 @@ if SCRIPT_DIR not in sys.path:
 from ksp_protocol import (
     DynamicHeader,
     FRAME_DATA,
+    FRAME_HEARTBEAT,
+    FRAMING_H2_JSON,
+    FRAMING_TLS_RECORD,
+    H2_FRAME_DATA,
+    H2_MAX_CHUNK_LEN,
+    H2_MAX_PACKET_LEN,
+    H2_MIN_PACKET_LEN,
     IntegrityError,
     ReplayCache,
     TLS_REC_APPDATA,
@@ -36,10 +43,14 @@ from ksp_protocol import (
     TLS_REC_HANDSHAKE,
     build_client_hello,
     compute_adaptive_padding,
+    decode_h2_json_body,
     decode_packet,
+    encode_h2_json_packet,
     encode_packet,
     parse_client_hello,
+    shannon_entropy,
     strip_mask,
+    unpack_h2_frames,
     verify_client_hello_and_build_server_flight,
     verify_server_hello_and_derive,
     ws_encode_frame,
@@ -67,7 +78,9 @@ class KspProtocolUnitTests(unittest.TestCase):
     def test_handshake_replay_and_tamper_resistance(self) -> None:
         token = "koko-v2-super-secret"
         rc = ReplayCache()
-        ch_raw, c_state = build_client_hello("m.google.com", token)
+        ch_raw, c_state = build_client_hello(
+            "m.google.com", token, framing_mode=FRAMING_TLS_RECORD
+        )
         self.assertEqual(ch_raw[0], 0x16)
         info = parse_client_hello(ch_raw)
         self.assertIsNotNone(info)
@@ -77,6 +90,7 @@ class KspProtocolUnitTests(unittest.TestCase):
         res = verify_client_hello_and_build_server_flight(info, token, replay_cache=rc)
         self.assertIsNotNone(res)
         flight, s_keys = res
+        self.assertEqual(s_keys.framing_mode, FRAMING_TLS_RECORD)
 
         # Replay of identical ClientHello is rejected (probe fallback)
         self.assertIsNone(verify_client_hello_and_build_server_flight(info, token, replay_cache=rc))
@@ -84,7 +98,10 @@ class KspProtocolUnitTests(unittest.TestCase):
         # Wrong token is rejected
         self.assertIsNone(
             verify_client_hello_and_build_server_flight(
-                parse_client_hello(build_client_hello("m.google.com", "wrong")[0]), token
+                parse_client_hello(
+                    build_client_hello("m.google.com", "wrong", framing_mode=FRAMING_TLS_RECORD)[0]
+                ),
+                token,
             )
         )
 
@@ -125,6 +142,57 @@ class KspProtocolUnitTests(unittest.TestCase):
         self.assertGreaterEqual(min(small_pads), 16)
         self.assertLessEqual(max(bulk_pads), 32)
         self.assertGreater(sum(small_pads) / len(small_pads), sum(bulk_pads) / len(bulk_pads))
+
+    def test_h2_json_framing_entropy_and_packet_sizes(self) -> None:
+        token = "koko-h2-entropy-test"
+        rc = ReplayCache()
+        ch_raw, c_state = build_client_hello("api.example.com", token, framing_mode=FRAMING_H2_JSON)
+        info = parse_client_hello(ch_raw)
+        self.assertIsNotNone(info)
+        res = verify_client_hello_and_build_server_flight(info, token, replay_cache=rc)
+        self.assertIsNotNone(res)
+        flight, s_keys = res
+        self.assertEqual(s_keys.framing_mode, FRAMING_H2_JSON)
+        self.assertEqual(s_keys.max_chunk_len, H2_MAX_CHUNK_LEN)
+
+        sh_len = struct.unpack(">H", flight[3:5])[0]
+        c_keys = verify_server_hello_and_derive(c_state, flight[: 5 + sh_len])
+        self.assertEqual(c_keys.framing_mode, FRAMING_H2_JSON)
+
+        tail_frames = unpack_h2_frames(flight[5 + sh_len :])
+        data_bodies = [body for ftype, _fl, _sid, body in tail_frames if ftype == H2_FRAME_DATA]
+        self.assertEqual(len(data_bodies), 1)
+        fin_hdr, _ = decode_h2_json_body(c_keys.recv, data_bodies[0])
+        self.assertEqual(fin_hdr.stream_id, 0)
+
+        wire_capture = bytearray()
+        observed_lens = []
+        sample_sizes = [0, 1, 16, 64, 180, 320, 480, H2_MAX_CHUNK_LEN]
+        for i in range(80):
+            plen = sample_sizes[i % len(sample_sizes)]
+            ftype = FRAME_HEARTBEAT if plen == 0 else FRAME_DATA
+            sid = 0 if plen == 0 else ((i % 5) * 2 + 1)
+            payload = os.urandom(plen)
+            pkt = encode_h2_json_packet(c_keys.send, ftype, stream_id=sid, payload=payload)
+            observed_lens.append(len(pkt))
+            self.assertGreaterEqual(len(pkt), H2_MIN_PACKET_LEN)
+            self.assertLessEqual(len(pkt), H2_MAX_PACKET_LEN)
+            self.assertEqual(pkt[3], H2_FRAME_DATA)
+            json_body = pkt[9:]
+            self.assertTrue(all(32 <= b <= 126 for b in json_body))
+            wire_capture.extend(json_body)
+            dec_hdr, dec_out = decode_h2_json_body(s_keys.recv, json_body)
+            self.assertEqual(dec_hdr.frame_type, ftype)
+            self.assertEqual(dec_out, payload)
+
+        # Verify packet length randomization spread and low Shannon entropy (< 6.0 bits/byte)
+        self.assertGreater(len(set(observed_lens)), 15)
+        ent = shannon_entropy(bytes(wire_capture))
+        self.assertLess(ent, 6.0, f"Expected H2-JSON entropy < 6.0, got {ent:.3f}")
+
+        # Oversized chunk > H2_MAX_CHUNK_LEN rejected cleanly
+        with self.assertRaises(ValueError):
+            encode_h2_json_packet(c_keys.send, FRAME_DATA, 1, b"x" * (H2_MAX_CHUNK_LEN + 1))
 
 
 class KspAsyncEndToEndTests(unittest.IsolatedAsyncioTestCase):
@@ -294,23 +362,19 @@ class KspAsyncEndToEndTests(unittest.IsolatedAsyncioTestCase):
         head = await r.readuntil(b"\r\n\r\n")
         self.assertIn(b"101 Switching Protocols", head)
 
-        # Complete full KSP-v2 handshake & echo stream inside WebSocket binary frames
-        ch_bytes, hs_state = build_client_hello("d111.cloudfront.net", self.token)
+        # Complete full KSP-v2 handshake & echo stream inside WebSocket binary frames (h2_json)
+        ch_bytes, hs_state = build_client_hello(
+            "d111.cloudfront.net", self.token, framing_mode=FRAMING_H2_JSON
+        )
         w.write(ws_encode_frame(ch_bytes, mask=True, opcode=0x82))
         await w.drain()
         flight = await ws_read_message(r, w, server_side=False)
         self.assertIsNotNone(flight)
         sh_len = struct.unpack(">H", flight[3:5])[0]
         keys = verify_server_hello_and_derive(hs_state, flight[: 5 + sh_len])
-        # Decode server FIN packet inside flight
-        pos = 5 + sh_len
-        while pos + 5 <= len(flight):
-            rh = flight[pos : pos + 5]
-            rl = struct.unpack(">H", rh[3:5])[0]
-            rb = flight[pos + 5 : pos + 5 + rl]
-            pos += 5 + rl
-            if rh[0] == TLS_REC_APPDATA:
-                decode_packet(keys.recv, rh, rb)
+        for ftype, _fl, _sid, body in unpack_h2_frames(flight[5 + sh_len :]):
+            if ftype == H2_FRAME_DATA:
+                decode_h2_json_body(keys.recv, body)
 
         transport = KspMuxTransport(
             reader=r,
@@ -338,6 +402,101 @@ class KspAsyncEndToEndTests(unittest.IsolatedAsyncioTestCase):
             bg.cancel()
             w.close()
             await w.wait_closed()
+
+    async def test_legacy_tls_record_mode_multiplexed(self) -> None:
+        cli_cfg = ClientSettings(
+            server_host="127.0.0.1",
+            server_port=self.srv_port,
+            sni="legacy.example.com",
+            token=self.token,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            pool_size=1,
+            framing_mode=FRAMING_TLS_RECORD,
+            heartbeat_sec=5,
+            rotate_sec=15,
+        )
+        client = StealthAsyncClient(cli_cfg)
+        local_port = await client.start()
+        try:
+            r, w = await socks5_dial_through_local(local_port, "127.0.0.1", self.echo_port)
+            payload = os.urandom(32768)
+            w.write(payload)
+            await w.drain()
+            got = await r.readexactly(len(payload))
+            self.assertEqual(got, payload)
+            w.close()
+            await w.wait_closed()
+        finally:
+            await client.stop()
+
+    async def test_wire_entropy_and_packet_size_on_real_tcp_proxy(self) -> None:
+        captured_c2s = bytearray()
+        captured_s2c = bytearray()
+
+        async def handle_tap(c_r: asyncio.StreamReader, c_w: asyncio.StreamWriter) -> None:
+            s_r, s_w = await asyncio.open_connection("127.0.0.1", self.srv_port)
+
+            async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, sink: bytearray) -> None:
+                try:
+                    while True:
+                        d = await src.read(65536)
+                        if not d:
+                            break
+                        sink.extend(d)
+                        dst.write(d)
+                        await dst.drain()
+                except Exception:
+                    pass
+                finally:
+                    dst.close()
+
+            await asyncio.gather(
+                pump(c_r, s_w, captured_c2s),
+                pump(s_r, c_w, captured_s2c),
+            )
+
+        tap_srv = await asyncio.start_server(handle_tap, "127.0.0.1", 0)
+        tap_port = tap_srv.sockets[0].getsockname()[1]
+        cli_cfg = ClientSettings(
+            server_host="127.0.0.1",
+            server_port=tap_port,
+            sni="telemetry.example.org",
+            token=self.token,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            pool_size=1,
+            framing_mode=FRAMING_H2_JSON,
+            heartbeat_sec=5,
+            rotate_sec=15,
+        )
+        client = StealthAsyncClient(cli_cfg)
+        local_port = await client.start()
+        try:
+            r, w = await socks5_dial_through_local(local_port, "127.0.0.1", self.echo_port)
+            blob = os.urandom(24576)
+            w.write(blob)
+            await w.drain()
+            self.assertEqual(await r.readexactly(len(blob)), blob)
+            w.close()
+            await w.wait_closed()
+        finally:
+            await client.stop()
+            tap_srv.close()
+            await tap_srv.wait_closed()
+
+        from ksp_protocol import H2_PREFACE
+        c2s = bytes(captured_c2s)
+        idx = c2s.find(H2_PREFACE)
+        self.assertGreater(idx, 50, "Expected TLS ClientHello before H2 preface")
+        frames = unpack_h2_frames(c2s[idx:])
+        data_frames = [body for ftype, _fl, _sid, body in frames if ftype == H2_FRAME_DATA]
+        self.assertGreater(len(data_frames), 10)
+        for body in data_frames:
+            pkt_len = 9 + len(body)
+            self.assertGreaterEqual(pkt_len, H2_MIN_PACKET_LEN)
+            self.assertLessEqual(pkt_len, H2_MAX_PACKET_LEN)
+        self.assertLess(shannon_entropy(b"".join(data_frames)), 6.0)
 
 
 if __name__ == "__main__":
