@@ -61,29 +61,67 @@ getprop() {
   grep -E "^$1=" "$INSTALL_DIR/server.properties" 2>/dev/null | head -1 | cut -d= -f2-
 }
 
+detect_pubip() {
+  curl -fsS4 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo 'VPS_IP'
+}
+
+allow_tcp_port() {
+  local p="$1"
+  [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null || return 0
+  if command -v ufw >/dev/null 2>&1; then
+    ufw allow "${p}/tcp" >/dev/null 2>&1 || true
+  elif command -v firewall-cmd >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port="${p}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+}
+
 build_oneclick_link() {
-  local host="$1" port="$2" tok="$3" sni="$4" pad="$5" rot="$6" hb="$7"
-  python3 - "$host" "$port" "$tok" "$sni" "$pad" "$rot" "$hb" <<'PY'
+  local host="$1" port="$2" tok="$3" sni="$4" framing="$5" pad="$6" rot="$7" hb="$8"
+  local cdn_host="${9:-}" cdn_port="${10:-443}" ws_path="${11:-/}"
+  python3 - "$host" "$port" "$tok" "$sni" "$framing" "$pad" "$rot" "$hb" "$cdn_host" "$cdn_port" "$ws_path" <<'PY'
 import base64, json, sys
-h, p, t, sni, pm, rot, hb = sys.argv[1:8]
+h, p, t, sni, fm, pm, rot, hb, ch, cp, wsp = sys.argv[1:12]
+use_cdn = bool(ch.strip())
 payload = {
     "v": "v2",
-    "h": h,
+    "h": h.strip(),
     "p": int(p or 443),
-    "t": t,
-    "sni": sni or "m.google.com",
-    "fm": "h2_json",
-    "pm": pm or "adaptive",
+    "t": t.strip(),
+    "sni": sni.strip() or "m.google.com",
+    "fm": "tls_record" if fm.strip() == "tls_record" else "h2_json",
+    "pm": pm.strip() or "adaptive",
     "rot": int(rot or 120),
     "hb": int(hb or 25),
     "br": "socks5",
     "tls": True,
     "mux": True,
-    "cdn": False,
+    "cdn": use_cdn,
 }
+if use_cdn:
+    payload["ch"] = ch.strip()
+    payload["cp"] = str(int(cp or 443))
+    payload["wsp"] = wsp.strip() or "/"
 raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 print("kkstealth://" + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("="))
 PY
+}
+
+current_oneclick_link() {
+  local pubip eff_host lport tok sni fm pm rs hb ch cp wsp
+  pubip="$(detect_pubip)"
+  eff_host="$(getprop publicHost)"; eff_host="${eff_host:-$pubip}"
+  lport="$(getprop listenPort)"; lport="${lport:-443}"
+  tok="$(getprop token)"
+  sni="$(getprop sniHint)"; sni="${sni:-m.google.com}"
+  fm="$(getprop framingMode)"; fm="${fm:-h2_json}"
+  pm="$(getprop paddingMode)"; pm="${pm:-adaptive}"
+  rs="$(getprop rotateSec)"; rs="${rs:-120}"
+  hb="$(getprop heartbeatSec)"; hb="${hb:-25}"
+  ch="$(getprop cdnHost)"
+  cp="$(getprop cdnPort)"; cp="${cp:-443}"
+  wsp="$(getprop wsPath)"; wsp="${wsp:-/}"
+  build_oneclick_link "$eff_host" "$lport" "$tok" "$sni" "$fm" "$pm" "$rs" "$hb" "$ch" "$cp" "$wsp"
 }
 
 extract_embedded_python() {
@@ -626,97 +664,131 @@ manage() {
   [ -f "$cfg" ] || die "No server.properties at $INSTALL_DIR — run installer first."
 
   while true; do
-    local active; active="$(systemctl is-active "$SERVICE" 2>/dev/null || echo inactive)"
-    local pubip; pubip="$(curl -fsS4 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}' || echo 'VPS_IP')"
-    local lport tok sni pm rs hb oneclick
+    local active pubip pub_custom eff_host lhost lport hport tok sni fm pm rs hb ch cp wsp oneclick
+    active="$(systemctl is-active "$SERVICE" 2>/dev/null || echo inactive)"
+    pubip="$(detect_pubip)"
+    pub_custom="$(getprop publicHost)"
+    eff_host="${pub_custom:-$pubip}"
+    lhost="$(getprop listenHost)"; lhost="${lhost:-0.0.0.0}"
     lport="$(getprop listenPort)"; lport="${lport:-443}"
+    hport="$(getprop httpPort)"; hport="${hport:-0}"
     tok="$(getprop token)"
     sni="$(getprop sniHint)"; sni="${sni:-m.google.com}"
+    fm="$(getprop framingMode)"; fm="${fm:-h2_json}"
     pm="$(getprop paddingMode)"; pm="${pm:-adaptive}"
     rs="$(getprop rotateSec)"; rs="${rs:-120}"
     hb="$(getprop heartbeatSec)"; hb="${hb:-25}"
-    oneclick="$(build_oneclick_link "$pubip" "$lport" "$tok" "$sni" "$pm" "$rs" "$hb")"
+    ch="$(getprop cdnHost)"
+    cp="$(getprop cdnPort)"; cp="${cp:-443}"
+    wsp="$(getprop wsPath)"; wsp="${wsp:-/}"
+    oneclick="$(build_oneclick_link "$eff_host" "$lport" "$tok" "$sni" "$fm" "$pm" "$rs" "$hb" "$ch" "$cp" "$wsp")"
 
     printf "\n${C_CYAN}============================================================${C_RESET}\n"
     printf "         ${C_BOLD}KK VPN Stealth v2 (KSP-v2) VPS Manager${C_RESET}\n"
     printf "${C_CYAN}============================================================${C_RESET}\n"
     printf "  Service Status   : %b\n" "$([ "$active" = "active" ] && printf "${C_GREEN}RUNNING (active)${C_RESET}" || printf "${C_RED}%s${C_RESET}" "$active")"
-    printf "  Server IP        : %s\n" "$pubip"
-    printf "  Listen Port      : %s\n" "$lport"
-    printf "  CDN HTTP Port    : %s\n" "$(getprop httpPort)"
-    printf "  Front SNI Hint   : %s\n" "$sni"
-    printf "  Auth Token       : %s\n" "$tok"
-    printf "  Padding Mode     : %s\n" "$pm"
-    printf "  Wire Framing     : auto-negotiated per client (h2_json / tls_record)\n"
-    printf "  Key Rotate (sec) : %s\n" "$rs"
-    printf "  Heartbeat (sec)  : %s\n" "$hb"
+    printf "  Public Host / IP : %s%s\n" "$eff_host" "$([ -n "$pub_custom" ] && printf " (custom)" || printf " (auto)")"
+    printf "  Listen Bind:Port : %s:%s\n" "$lhost" "$lport"
+    printf "  Front SNI / Host : %s\n" "$sni"
+    printf "  CloudFront CDN   : %s (origin port: %s)\n" "$([ -n "$ch" ] && printf "%s:%s%s" "$ch" "$cp" "$wsp" || printf "disabled")" "$hport"
     printf "  Decoy Fallback   : %s (%s:%s)\n" "$(getprop fallback)" "$(getprop forwardHost)" "$(getprop forwardPort)"
+    printf "  Auth Token       : %s\n" "$tok"
+    printf "  Framing / Pad    : %s / %s\n" "$fm" "$pm"
+    printf "  Rotate / HB (s)  : %ss / %ss\n" "$rs" "$hb"
     printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
     printf "  ${C_GREEN}One-Click Admin Import String:${C_RESET}\n\n%s\n\n" "$oneclick"
     printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
-    printf "  1) Change Listen Port          6) Change Padding Mode\n"
-    printf "  2) Change Auth Token           7) Change Key Rotate Interval\n"
-    printf "  3) Change Decoy Host & Port    8) Change Heartbeat Interval\n"
-    printf "  4) Change CloudFront HTTP Port 9) Run Protocol Self-Test\n"
-    printf "  5) View Live Logs              s) Change Front SNI Hint\n"
-    printf "  r) Restart Service             0) Exit\n"
+    printf "  1) Change Public Host / Domain   6) Change Auth Token\n"
+    printf "  2) Change Listen Host & Port     7) Change Framing & Padding\n"
+    printf "  3) Change Front SNI / Bug Host   8) Change Rotate & Heartbeat\n"
+    printf "  4) Change CloudFront CDN & Port  9) View Live Logs\n"
+    printf "  5) Change Decoy Host & Port      t) Run Protocol Self-Test\n"
+    printf "  r) Restart Service               0) Exit\n"
     printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
 
     local choice
     choice="$(read_input "Choose option" "0")"
     case "$choice" in
       1)
-        local np; np="$(read_input "New Listen Port" "$(getprop listenPort)")"
-        setprop listenPort "$np"
-        command -v ufw >/dev/null 2>&1 && ufw allow "$np/tcp" >/dev/null 2>&1 || true
-        systemctl restart "$SERVICE" && info "Updated port & restarted."
+        local nhost
+        nhost="$(read_input "Custom Public Host/Domain (type 'auto' for VPS IP $pubip)" "$eff_host")"
+        if [ "$nhost" = "auto" ] || [ "$nhost" = "AUTO" ]; then
+          setprop publicHost ""
+          info "Reset Public Host to auto-detected VPS IP ($pubip)."
+        else
+          setprop publicHost "$nhost"
+          info "Updated Public Host -> $nhost (reflected in One-Click string)."
+        fi
         ;;
       2)
-        local def_tok; def_tok="$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-        local nt; nt="$(read_input "New Auth Token" "$def_tok")"
-        setprop token "$nt"
-        systemctl restart "$SERVICE" && info "Updated token & restarted."
+        local nlh nlp
+        nlh="$(read_input "Listen Bind Host (0.0.0.0 for all interfaces)" "$lhost")"
+        nlp="$(read_input "Listen Port (eg: 443, 8443, 2053)" "$lport")"
+        setprop listenHost "$nlh"
+        setprop listenPort "$nlp"
+        allow_tcp_port "$nlp"
+        systemctl restart "$SERVICE" && info "Updated listen address -> ${nlh}:${nlp} & restarted."
         ;;
       3)
-        local nh; nh="$(read_input "Decoy Host" "$(getprop forwardHost)")"
-        local nhp; nhp="$(read_input "Decoy Port" "$(getprop forwardPort)")"
-        setprop forwardHost "$nh"
-        setprop forwardPort "$nhp"
-        systemctl restart "$SERVICE" && info "Updated decoy & restarted."
+        local nsni
+        nsni="$(read_input "Front SNI / Bug Host (eg: m.google.com)" "$sni")"
+        setprop sniHint "$nsni"
+        info "Updated Front SNI -> $nsni (reflected in One-Click string)."
         ;;
       4)
-        local hp; hp="$(read_input "Secondary HTTP/WS Port for CloudFront (0 to disable)" "$(getprop httpPort)")"
-        setprop httpPort "$hp"
-        if [ "$hp" -gt 0 ] 2>/dev/null; then
-          command -v ufw >/dev/null 2>&1 && ufw allow "$hp/tcp" >/dev/null 2>&1 || true
+        local nch ncp nwsp nhp
+        nch="$(read_input "CloudFront CDN Domain (type 'off' to disable)" "${ch:-off}")"
+        if [ "$nch" = "off" ] || [ "$nch" = "OFF" ] || [ "$nch" = "none" ]; then
+          setprop cdnHost ""
+          info "Disabled CloudFront CDN host in One-Click string."
+        else
+          ncp="$(read_input "CloudFront CDN Port" "$cp")"
+          nwsp="$(read_input "WebSocket Path" "$wsp")"
+          setprop cdnHost "$nch"
+          setprop cdnPort "$ncp"
+          setprop wsPath "$nwsp"
         fi
-        systemctl restart "$SERVICE" && info "Updated HTTP port & restarted."
+        nhp="$(read_input "VPS Origin HTTP/WS Port for CloudFront (0 to disable)" "$hport")"
+        setprop httpPort "$nhp"
+        allow_tcp_port "$nhp"
+        systemctl restart "$SERVICE" && info "Updated CloudFront / HTTP origin settings & restarted."
         ;;
       5)
-        journalctl -u "$SERVICE" -f -n 80 || true
+        local ndh ndp
+        ndh="$(read_input "Decoy Fallback Host (eg: www.google.com)" "$(getprop forwardHost)")"
+        ndp="$(read_input "Decoy Fallback Port (eg: 443)" "$(getprop forwardPort)")"
+        setprop forwardHost "$ndh"
+        setprop forwardPort "$ndp"
+        systemctl restart "$SERVICE" && info "Updated decoy fallback -> ${ndh}:${ndp} & restarted."
         ;;
       6)
-        local pm; pm="$(read_input "Padding Mode (adaptive|web_heavy|throughput)" "$(getprop paddingMode)")"
-        setprop paddingMode "$pm"
-        systemctl restart "$SERVICE" && info "Updated padding mode & restarted."
+        local def_tok nt
+        def_tok="$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        nt="$(read_input "New Auth Token" "$def_tok")"
+        setprop token "$nt"
+        systemctl restart "$SERVICE" && info "Updated auth token & restarted."
         ;;
       7)
-        local rs; rs="$(read_input "Key Rotation Interval Seconds (>=15)" "$(getprop rotateSec)")"
-        setprop rotateSec "$rs"
-        systemctl restart "$SERVICE" && info "Updated key rotation & restarted."
+        local nfm npm
+        nfm="$(read_input "Wire Framing Mode (h2_json|tls_record)" "$fm")"
+        npm="$(read_input "Adaptive Padding Mode (adaptive|web_heavy|throughput)" "$pm")"
+        setprop framingMode "$nfm"
+        setprop paddingMode "$npm"
+        systemctl restart "$SERVICE" && info "Updated framing ($nfm) & padding ($npm) & restarted."
         ;;
       8)
-        local hb; hb="$(read_input "Heartbeat Interval Seconds (>=5)" "$(getprop heartbeatSec)")"
-        setprop heartbeatSec "$hb"
-        systemctl restart "$SERVICE" && info "Updated heartbeat & restarted."
+        local nrs nhb
+        nrs="$(read_input "Key Rotation Interval Seconds (>=15)" "$rs")"
+        nhb="$(read_input "Heartbeat Interval Seconds (>=5)" "$hb")"
+        setprop rotateSec "$nrs"
+        setprop heartbeatSec "$nhb"
+        systemctl restart "$SERVICE" && info "Updated rotate (${nrs}s) & heartbeat (${nhb}s) & restarted."
         ;;
       9)
-        "$INSTALL_DIR/venv/bin/python" "$INSTALL_DIR/python/test_ksp_v2.py"
+        journalctl -u "$SERVICE" -f -n 80 || true
         ;;
-      s|S)
-        local nsni; nsni="$(read_input "Front SNI Hint (eg: m.google.com)" "$(getprop sniHint)")"
-        setprop sniHint "$nsni"
-        info "Updated SNI hint (reflected in One-Click string)."
+      t|T)
+        "$INSTALL_DIR/venv/bin/python" "$INSTALL_DIR/python/test_ksp_v2.py"
         ;;
       r|R)
         systemctl restart "$SERVICE" && info "Service restarted: $(systemctl is-active "$SERVICE")"
@@ -740,16 +812,22 @@ fi
 
 if [ "${1:-}" = "link" ] || [ "${1:-}" = "--link" ]; then
   [ -f "$INSTALL_DIR/server.properties" ] || die "No server.properties at $INSTALL_DIR — run installer first."
-  PUBIP="$(curl -fsS4 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}' || echo 'VPS_IP')"
-  build_oneclick_link \
-    "$PUBIP" \
-    "$(getprop listenPort)" \
-    "$(getprop token)" \
-    "$(getprop sniHint)" \
-    "$(getprop paddingMode)" \
-    "$(getprop rotateSec)" \
-    "$(getprop heartbeatSec)"
+  current_oneclick_link
   exit 0
+fi
+
+# If already installed and invoked interactively without --reinstall, offer Host/Port Manager Menu
+if [ -f "$INSTALL_DIR/server.properties" ] && [ "${1:-}" != "--reinstall" ] && [ -z "${FORCE_INSTALL:-}" ] && [ -z "${TOKEN:-}" ]; then
+  printf "\n${C_YELLOW}KK VPN Stealth v2 is already installed at %s.${C_RESET}\n" "$INSTALL_DIR"
+  printf "  1) Open Host / Port & Settings Manager Menu (recommended)\n"
+  printf "  2) Reinstall / Reconfigure from scratch\n"
+  printf "  0) Exit\n"
+  EXIST_CHOICE="$(read_input "Choose option" "1")"
+  case "$EXIST_CHOICE" in
+    1) manage; exit 0 ;;
+    2) ;;
+    *) exit 0 ;;
+  esac
 fi
 
 clear 2>/dev/null || true
@@ -771,17 +849,27 @@ install_pkgs() {
   esac
 }
 
-PUBIP="$(curl -fsS4 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}' || echo 'YOUR_VPS_IP')"
-PORT="$(read_input "1) KSP-v2 Listen Port" "443" "${PORT:-}")"
+PUBIP="$(detect_pubip)"
+PUBLIC_HOST="$(read_input "1) Public Host / Domain (for Admin App)" "$PUBIP" "${PUBLIC_HOST:-}")"
+LISTEN_HOST="$(read_input "2) Listen Bind Host" "0.0.0.0" "${LISTEN_HOST:-}")"
+PORT="$(read_input "3) KSP-v2 Listen Port" "443" "${PORT:-}")"
 DEFAULT_TOKEN="$(head -c16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-TOKEN="$(read_input "2) Shared Secret Auth Token" "$DEFAULT_TOKEN" "${TOKEN:-}")"
-SNI_HINT="$(read_input "3) Recommended Front SNI for Admin App" "m.google.com" "${SNI:-}")"
-PADDING_MODE="$(read_input "4) Adaptive Padding Mode (adaptive|web_heavy|throughput)" "adaptive" "${PADDING_MODE:-}")"
-ROTATE_SEC="$(read_input "5) Masking Key Rotation Interval (sec)" "120" "${ROTATE_SEC:-}")"
-HEARTBEAT_SEC="$(read_input "6) Jittered Heartbeat Interval (sec)" "25" "${HEARTBEAT_SEC:-}")"
-FORWARD_HOST="$(read_input "7) Decoy HTTPS Host for Active Probes" "www.google.com" "${FORWARD_HOST:-}")"
-FORWARD_PORT="$(read_input "8) Decoy Port" "443" "${FORWARD_PORT:-}")"
-HTTP_PORT="$(read_input "9) Optional Secondary HTTP/WS Port for CloudFront (0 to skip)" "8080" "${HTTP_PORT:-}")"
+TOKEN="$(read_input "4) Shared Secret Auth Token" "$DEFAULT_TOKEN" "${TOKEN:-}")"
+SNI_HINT="$(read_input "5) Front SNI / Bug Host" "m.google.com" "${SNI:-}")"
+FRAMING_MODE="$(read_input "6) Wire Framing Mode (h2_json|tls_record)" "h2_json" "${FRAMING_MODE:-}")"
+PADDING_MODE="$(read_input "7) Adaptive Padding Mode (adaptive|web_heavy|throughput)" "adaptive" "${PADDING_MODE:-}")"
+ROTATE_SEC="$(read_input "8) Masking Key Rotation Interval (sec)" "120" "${ROTATE_SEC:-}")"
+HEARTBEAT_SEC="$(read_input "9) Jittered Heartbeat Interval (sec)" "25" "${HEARTBEAT_SEC:-}")"
+FORWARD_HOST="$(read_input "10) Decoy HTTPS Host for Active Probes" "www.google.com" "${FORWARD_HOST:-}")"
+FORWARD_PORT="$(read_input "11) Decoy Port" "443" "${FORWARD_PORT:-}")"
+HTTP_PORT="$(read_input "12) Optional Secondary HTTP/WS Port for CloudFront (0 to skip)" "8080" "${HTTP_PORT:-}")"
+CDN_HOST="$(read_input "13) Optional CloudFront CDN Domain (leave blank to skip)" "" "${CDN_HOST:-}")"
+CDN_PORT="443"
+WS_PATH="/"
+if [ -n "$CDN_HOST" ]; then
+  CDN_PORT="$(read_input "14) CloudFront CDN Port" "443" "${CDN_PORT:-}")"
+  WS_PATH="$(read_input "15) CloudFront WebSocket Path" "/" "${WS_PATH:-}")"
+fi
 
 log "Installing system packages..."
 if [ "$PM" = "apt" ]; then
@@ -817,18 +905,23 @@ python3 -m venv "$INSTALL_DIR/venv"
 info "Python runtime ready: $("$INSTALL_DIR/venv/bin/python" --version)"
 
 cat > "$INSTALL_DIR/server.properties" <<CFG
-listenHost=0.0.0.0
+listenHost=${LISTEN_HOST}
 listenPort=${PORT}
 httpPort=${HTTP_PORT}
+publicHost=$([ "$PUBLIC_HOST" != "$PUBIP" ] && echo "$PUBLIC_HOST" || echo "")
 token=${TOKEN}
 fallback=forward
 forwardHost=${FORWARD_HOST}
 forwardPort=${FORWARD_PORT}
 forwardTls=auto
+framingMode=${FRAMING_MODE}
 paddingMode=${PADDING_MODE}
 heartbeatSec=${HEARTBEAT_SEC}
 rotateSec=${ROTATE_SEC}
 sniHint=${SNI_HINT}
+cdnHost=${CDN_HOST}
+cdnPort=${CDN_PORT}
+wsPath=${WS_PATH}
 logLevel=INFO
 CFG
 chmod 600 "$INSTALL_DIR/server.properties"
@@ -877,9 +970,6 @@ if [ -f "$0" ] && grep -q "__KSP_V2_TAR_B64__" "$0" 2>/dev/null; then
 elif [ -f "$SCRIPT_DIR/install_v2.sh" ]; then
   cp -f "$SCRIPT_DIR/install_v2.sh" "$INSTALL_DIR/install_v2.sh"
   chmod +x "$INSTALL_DIR/install_v2.sh"
-else
-  curl -fsSL "https://raw.githubusercontent.com/sugitan-byte/SNI-Stealth/main/install_v2.sh" -o "$INSTALL_DIR/install_v2.sh" || true
-  [ -f "$INSTALL_DIR/install_v2.sh" ] && chmod +x "$INSTALL_DIR/install_v2.sh"
 fi
 
 cat > /usr/local/bin/kk-stealth <<EOF
@@ -891,36 +981,29 @@ exec sudo ${INSTALL_DIR}/install_v2.sh menu
 EOF
 chmod +x /usr/local/bin/kk-stealth
 
-if command -v ufw >/dev/null 2>&1; then
-  ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
-  if [ "$HTTP_PORT" -gt 0 ] 2>/dev/null; then
-    ufw allow "${HTTP_PORT}/tcp" >/dev/null 2>&1 || true
-  fi
-elif command -v firewall-cmd >/dev/null 2>&1; then
-  firewall-cmd --permanent --add-port="${PORT}/tcp" >/dev/null 2>&1 || true
-  if [ "$HTTP_PORT" -gt 0 ] 2>/dev/null; then
-    firewall-cmd --permanent --add-port="${HTTP_PORT}/tcp" >/dev/null 2>&1 || true
-  fi
-  firewall-cmd --reload >/dev/null 2>&1 || true
-fi
+allow_tcp_port "$PORT"
+allow_tcp_port "$HTTP_PORT"
 
 STATE="$(systemctl is-active "$SERVICE" 2>/dev/null || echo unknown)"
-ONECLICK_LINK="$(build_oneclick_link "$PUBIP" "$PORT" "$TOKEN" "$SNI_HINT" "$PADDING_MODE" "$ROTATE_SEC" "$HEARTBEAT_SEC")"
+ONECLICK_LINK="$(build_oneclick_link "$PUBLIC_HOST" "$PORT" "$TOKEN" "$SNI_HINT" "$FRAMING_MODE" "$PADDING_MODE" "$ROTATE_SEC" "$HEARTBEAT_SEC" "$CDN_HOST" "$CDN_PORT" "$WS_PATH")"
 printf "\n${C_GREEN}====================================================================${C_RESET}\n"
 printf "  ${C_BOLD}KK VPN STEALTH v2 (KSP-v2) INSTALLED SUCCESSFULLY!${C_RESET}\n"
 printf "  Status: ${C_BOLD}%s${C_RESET}\n" "$STATE"
 printf "${C_GREEN}====================================================================${C_RESET}\n"
-printf "  Server IP / Host       : ${C_CYAN}%s${C_RESET}\n" "$PUBIP"
-printf "  Port                   : ${C_CYAN}%s${C_RESET}\n" "$PORT"
-printf "  Protocol Version       : ${C_GREEN}v2 (KSP-v2: TLS 1.3 + H2-JSON / ChaCha20-Poly1305)${C_RESET}\n"
-printf "  Forced SNI             : ${C_CYAN}%s${C_RESET}\n" "$SNI_HINT"
+printf "  Public Host / IP       : ${C_CYAN}%s${C_RESET}\n" "$PUBLIC_HOST"
+printf "  Listen Bind : Port     : ${C_CYAN}%s:%s${C_RESET}\n" "$LISTEN_HOST" "$PORT"
+printf "  Protocol Version       : ${C_GREEN}v2 (KSP-v2: TLS 1.3 + %s / ChaCha20-Poly1305)${C_RESET}\n" "$FRAMING_MODE"
+printf "  Forced SNI / Bug Host  : ${C_CYAN}%s${C_RESET}\n" "$SNI_HINT"
 printf "  Auth Token             : ${C_YELLOW}%s${C_RESET}\n" "$TOKEN"
 printf "  Adaptive Padding       : ${C_CYAN}%s${C_RESET}\n" "$PADDING_MODE"
 printf "  Mask Key Rotate (sec)  : ${C_CYAN}%s${C_RESET}\n" "$ROTATE_SEC"
 printf "  Heartbeat (sec)        : ${C_CYAN}%s${C_RESET}\n" "$HEARTBEAT_SEC"
 printf "  Decoy Fallback         : %s:%s\n" "$FORWARD_HOST" "$FORWARD_PORT"
 if [ "$HTTP_PORT" -gt 0 ] 2>/dev/null; then
-  printf "  CloudFront HTTP Origin : ${C_CYAN}%s:%s${C_RESET}\n" "$PUBIP" "$HTTP_PORT"
+  printf "  CloudFront HTTP Origin : ${C_CYAN}%s:%s${C_RESET}\n" "$PUBLIC_HOST" "$HTTP_PORT"
+fi
+if [ -n "$CDN_HOST" ]; then
+  printf "  CloudFront CDN Domain  : ${C_CYAN}%s:%s%s${C_RESET}\n" "$CDN_HOST" "$CDN_PORT" "$WS_PATH"
 fi
 printf "${C_CYAN}--------------------------------------------------------------------${C_RESET}\n"
 printf "  ${C_GREEN}ONE-CLICK ADMIN IMPORT STRING (Copy & Paste into KK VPN Admin):${C_RESET}\n\n"
