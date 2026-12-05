@@ -10,3 +10,8 @@ server.p12
 
 # OS junk
 .DS_Store
+
+# Python artifacts
+__pycache__/
+*.pyc
+venv/

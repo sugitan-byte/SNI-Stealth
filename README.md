@@ -1,4 +1,34 @@
-# STEALTH-Tunnel server
+# STEALTH-Tunnel Server (`v1` Java + `v2` Python KSP-v2 Asyncio)
+
+## STEALTH v2 (KSP-v2 — Recommended)
+
+High-concurrency Python `asyncio` server ([`python/stealth_server.py`](python/stealth_server.py)) + matching CLI client ([`python/stealth_client.py`](python/stealth_client.py)) implementing:
+- **TLS 1.3 Mimicry Handshake**: `0x16` ClientHello / ServerHello with X25519 ECDH + PSK HMAC-SHA256 authentication & anti-replay cache
+- **ChaCha20-Poly1305 AEAD** + **CRC-32 Dynamic Header**
+- **Dynamic Masking Layer**: 9–40 random bytes prepended per packet + keyed HMAC header XOR mask + periodic per-direction **Masking Key Rotation** (`FRAME_KEY_ROTATE`)
+- **Adaptive Padding**: shapes small packets toward HTTPS web sizes and keeps bulk 16 KB throughput near wire speed
+- **Multiplexing & Jittered Heartbeat**: multiple streams over persistent TCP/WebSocket connections
+- **Active Probe Resistance**: forwards non-authenticated TLS/HTTP probes transparently to genuine HTTPS decoy (e.g., `www.google.com:443`)
+
+### One-Click VPS Setup (Stealth v2)
+
+```bash
+sudo bash install_v2.sh
+```
+
+Or non-interactive:
+```bash
+sudo PORT=443 TOKEN=your-secret-token SNI=m.google.com PADDING_MODE=adaptive ROTATE_SEC=120 HEARTBEAT_SEC=25 bash install_v2.sh
+```
+
+Manage anytime via `kk-stealth`, logs via `journalctl -u kk-stealth-v2 -f`, and self-test with:
+```bash
+python3 python/test_ksp_v2.py
+```
+
+---
+
+## Legacy STEALTH v1 (Java 8)
 
 Standalone JVM endpoint for KoKo VPN's `STEALTH-Tunnel:` protocol. It listens for the client's
 forced-SNI TLS + HTTP-injection handshake, verifies a shared token, and bridges verified traffic to
