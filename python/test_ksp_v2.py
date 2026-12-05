@@ -194,6 +194,23 @@ class KspProtocolUnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             encode_h2_json_packet(c_keys.send, FRAME_DATA, 1, b"x" * (H2_MAX_CHUNK_LEN + 1))
 
+    def test_chrome_ja3_fingerprint_and_true_sni(self) -> None:
+        from ksp_protocol import DEFAULT_SNI, compute_ja3_from_client_hello
+
+        self.assertEqual(DEFAULT_SNI, "trueapp-insufficient.true.th")
+        ch_raw, _ = build_client_hello(DEFAULT_SNI, "phantom-secret")
+        self.assertGreaterEqual(len(ch_raw), 517)
+        info = parse_client_hello(ch_raw)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.sni, "trueapp-insufficient.true.th")
+        ja3_str, ja3_hash = compute_ja3_from_client_hello(ch_raw)
+        self.assertEqual(
+            ja3_str,
+            "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,"
+            "0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17513-21,29-23-24,0",
+        )
+        self.assertEqual(len(ja3_hash), 32)
+
 
 class KspAsyncEndToEndTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -497,6 +514,62 @@ class KspAsyncEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(pkt_len, H2_MIN_PACKET_LEN)
             self.assertLessEqual(pkt_len, H2_MAX_PACKET_LEN)
         self.assertLess(shannon_entropy(b"".join(data_frames)), 6.0)
+
+    async def test_client_hello_1byte_packet_splitting(self) -> None:
+        first_reads: list[bytes] = []
+
+        async def handle_split_tap(c_r: asyncio.StreamReader, c_w: asyncio.StreamWriter) -> None:
+            s_r, s_w = await asyncio.open_connection("127.0.0.1", self.srv_port)
+
+            async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, record: bool) -> None:
+                try:
+                    while True:
+                        d = await src.read(65536)
+                        if not d:
+                            break
+                        if record and len(first_reads) < 2:
+                            first_reads.append(d)
+                        dst.write(d)
+                        await dst.drain()
+                except Exception:
+                    pass
+                finally:
+                    dst.close()
+
+            await asyncio.gather(pump(c_r, s_w, True), pump(s_r, c_w, False))
+
+        tap_srv = await asyncio.start_server(handle_split_tap, "127.0.0.1", 0)
+        tap_port = tap_srv.sockets[0].getsockname()[1]
+        cli_cfg = ClientSettings(
+            server_host="127.0.0.1",
+            server_port=tap_port,
+            sni="trueapp-insufficient.true.th",
+            token=self.token,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            pool_size=1,
+            framing_mode=FRAMING_H2_JSON,
+            split_client_hello=True,
+            heartbeat_sec=10,
+            rotate_sec=15,
+        )
+        client = StealthAsyncClient(cli_cfg)
+        local_port = await client.start()
+        try:
+            r, w = await socks5_dial_through_local(local_port, "127.0.0.1", self.echo_port)
+            w.write(b"phantom-split-hello-ok")
+            await w.drain()
+            self.assertEqual(await r.readexactly(len(b"phantom-split-hello-ok")), b"phantom-split-hello-ok")
+            w.close()
+            await w.wait_closed()
+        finally:
+            await client.stop()
+            tap_srv.close()
+            await tap_srv.wait_closed()
+
+        self.assertGreaterEqual(len(first_reads), 2)
+        self.assertEqual(first_reads[0], b"\x16")
+        self.assertTrue(first_reads[1].startswith(b"\x03\x01"))
 
 
 if __name__ == "__main__":

@@ -93,6 +93,18 @@ H2_MIN_PACKET_LEN = 400
 H2_MAX_PACKET_LEN = 1400
 H2_MAX_CHUNK_LEN = 480
 
+DEFAULT_SNI = "trueapp-insufficient.true.th"
+DEFAULT_HEARTBEAT_SEC = 10
+
+# RFC 8701 GREASE values used by Chrome TLS 1.3 ClientHello
+GREASE_VALUES = (
+    0x0A0A, 0x1A1A, 0x2A2A, 0x3A3A,
+    0x4A4A, 0x5A5A, 0x6A6A, 0x7A7A,
+    0x8A8A, 0x9A9A, 0xAAAA, 0xBABA,
+    0xCACA, 0xDADA, 0xEAEA, 0xFAFA,
+)
+_GREASE_SET = frozenset(GREASE_VALUES)
+
 _H2_OPS = {
     FRAME_OPEN: "stream_open",
     FRAME_CLOSE: "stream_close",
@@ -266,7 +278,7 @@ class SessionKeys:
     recv: DirectionKeys
     framing_mode: str = FRAMING_H2_JSON
     padding_mode: str = "adaptive"
-    heartbeat_sec: int = 25
+    heartbeat_sec: int = DEFAULT_HEARTBEAT_SEC
     rotate_sec: int = 120
 
     @property
@@ -282,7 +294,7 @@ def derive_session_keys(
     is_server: bool,
     framing_mode: str = FRAMING_H2_JSON,
     padding_mode: str = "adaptive",
-    heartbeat_sec: int = 25,
+    heartbeat_sec: int = DEFAULT_HEARTBEAT_SEC,
     rotate_sec: int = 120,
 ) -> SessionKeys:
     """Run HKDF-SHA256 schedule matching KspCrypto.java byte-for-byte."""
@@ -789,10 +801,71 @@ def _encode_ext(ext_type: int, body: bytes) -> bytes:
     return struct.pack(">HH", ext_type, len(body)) + body
 
 
+def is_grease(val: int) -> bool:
+    return val in _GREASE_SET
+
+
+def compute_ja3_from_client_hello(raw_record: bytes) -> Tuple[str, str]:
+    """Extract canonical JA3 string and MD5 digest from a raw TLS ClientHello record."""
+    if len(raw_record) < 5 + 4 + 38 or raw_record[0] != TLS_REC_HANDSHAKE:
+        raise KSPProtocolError("Invalid ClientHello for JA3 computation")
+    hs = raw_record[5:]
+    hs_len = int.from_bytes(hs[1:4], "big")
+    body = hs[4 : 4 + hs_len]
+    pos = 0
+    tls_ver = struct.unpack(">H", body[pos : pos + 2])[0]
+    pos += 2 + 32  # version + random
+    sid_len = body[pos]
+    pos += 1 + sid_len
+    cs_len = struct.unpack(">H", body[pos : pos + 2])[0]
+    pos += 2
+    ciphers = []
+    for i in range(0, cs_len, 2):
+        c = struct.unpack(">H", body[pos + i : pos + i + 2])[0]
+        if not is_grease(c):
+            ciphers.append(str(c))
+    pos += cs_len
+    comp_len = body[pos]
+    pos += 1 + comp_len
+    ext_len = struct.unpack(">H", body[pos : pos + 2])[0]
+    pos += 2
+    end_ext = pos + ext_len
+    exts = []
+    curves = []
+    ec_fmts = []
+    while pos + 4 <= end_ext:
+        etype, elen = struct.unpack(">HH", body[pos : pos + 4])
+        pos += 4
+        edata = body[pos : pos + elen]
+        pos += elen
+        if not is_grease(etype):
+            exts.append(str(etype))
+        if etype == 0x000A and len(edata) >= 2:
+            glen = struct.unpack(">H", edata[:2])[0]
+            for i in range(2, min(len(edata), 2 + glen), 2):
+                g = struct.unpack(">H", edata[i : i + 2])[0]
+                if not is_grease(g):
+                    curves.append(str(g))
+        elif etype == 0x000B and len(edata) >= 1:
+            flen = edata[0]
+            for b in edata[1 : 1 + flen]:
+                ec_fmts.append(str(b))
+    ja3_str = (
+        f"{tls_ver},"
+        f"{'-'.join(ciphers)},"
+        f"{'-'.join(exts)},"
+        f"{'-'.join(curves)},"
+        f"{'-'.join(ec_fmts)}"
+    )
+    ja3_hash = hashlib.md5(ja3_str.encode("ascii")).hexdigest()
+    return ja3_str, ja3_hash
+
+
 def build_client_hello(
-    sni: str, token: str, framing_mode: str = FRAMING_H2_JSON
+    sni: str = DEFAULT_SNI, token: str = "", framing_mode: str = FRAMING_H2_JSON
 ) -> Tuple[bytes, ClientHandshakeState]:
-    """Build an authentic-looking TLS 1.3 ClientHello carrying X25519 + HMAC auth proof."""
+    """Build an authentic Chrome-fingerprint TLS 1.3 ClientHello (with RFC 8701 GREASE)
+    carrying X25519 + PSK HMAC-SHA256 auth proof."""
     auth_key = token_to_auth_key(token)
     priv = x25519.X25519PrivateKey.generate()
     c_pub = priv.public_key().public_bytes(
@@ -811,15 +884,20 @@ def build_client_hello(
     ).digest()[:24]
     session_id = masked_ts + ch_mac  # 32 random-looking bytes
 
-    # Standard Chrome-like TLS 1.3 + 1.2 cipher suites
+    # Authentic Chrome TLS 1.3 GREASE + 15 cipher suites
+    g_cipher, g_ext1, g_ext2, g_group, g_ver = random.sample(GREASE_VALUES, 5)
     ciphers = struct.pack(
-        ">11H",
+        ">16H",
+        g_cipher,
         0x1301, 0x1302, 0x1303,
         0xC02B, 0xC02F, 0xC02C, 0xC030,
-        0xCCA9, 0xCCA8, 0x009E, 0x009C,
+        0xCCA9, 0xCCA8,
+        0xC013, 0xC014,
+        0x009C, 0x009D, 0x002F, 0x0035,
     )
 
     exts = bytearray()
+    exts.extend(_encode_ext(g_ext1, b""))          # Leading GREASE extension
     clean_sni = (sni or "").strip()
     if clean_sni:
         sni_bytes = clean_sni.encode("idna")
@@ -828,18 +906,30 @@ def build_client_hello(
 
     exts.extend(_encode_ext(0x0017, b""))          # extended_master_secret
     exts.extend(_encode_ext(0xFF01, b"\x00"))      # renegotiation_info
-    exts.extend(_encode_ext(0x000A, struct.pack(">HHHH", 6, 0x001D, 0x0017, 0x0018)))  # supported_groups
+    exts.extend(
+        _encode_ext(0x000A, struct.pack(">5H", 8, g_group, 0x001D, 0x0017, 0x0018))
+    )  # supported_groups (GREASE + X25519, P-256, P-384)
     exts.extend(_encode_ext(0x000B, b"\x01\x00"))  # ec_point_formats
+    exts.extend(_encode_ext(0x0023, b""))          # session_ticket
     alpn = b"\x02h2\x08http/1.1"
     exts.extend(_encode_ext(0x0010, struct.pack(">H", len(alpn)) + alpn))
+    exts.extend(_encode_ext(0x0005, b"\x01\x00\x00\x00\x00"))  # status_request (OCSP)
     sig_algs = struct.pack(">H8H", 16, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601)
-    exts.extend(_encode_ext(0x000D, sig_algs))
-    exts.extend(_encode_ext(0x002B, b"\x04\x03\x04\x03\x03"))  # supported_versions: 1.3, 1.2
-    exts.extend(_encode_ext(0x002D, b"\x01\x01"))              # psk_key_exchange_modes
-    key_share_entry = struct.pack(">HH", 0x001D, len(c_pub)) + c_pub
-    exts.extend(_encode_ext(0x0033, struct.pack(">H", len(key_share_entry)) + key_share_entry))
-    # Variable ClientHello padding extension to obscure initial packet size
-    pad_cnt = random.randint(16, 112)
+    exts.extend(_encode_ext(0x000D, sig_algs))     # signature_algorithms
+    exts.extend(_encode_ext(0x0012, b""))          # signed_certificate_timestamp
+    # key_share: GREASE (1B 0x00) + X25519 (32B)
+    ks_entries = struct.pack(">HHB", g_group, 1, 0) + struct.pack(">HH", 0x001D, len(c_pub)) + c_pub
+    exts.extend(_encode_ext(0x0033, struct.pack(">H", len(ks_entries)) + ks_entries))
+    exts.extend(_encode_ext(0x002D, b"\x01\x01"))  # psk_key_exchange_modes
+    exts.extend(_encode_ext(0x002B, struct.pack(">B3H", 6, g_ver, 0x0304, 0x0303)))  # supported_versions
+    exts.extend(_encode_ext(0x001B, b"\x02\x00\x02"))          # compress_certificate (brotli)
+    exts.extend(_encode_ext(0x4469, b"\x00\x03\x02h2"))        # application_settings (ALPS h2)
+    exts.extend(_encode_ext(g_ext2, b"\x00"))                  # Trailing GREASE extension
+
+    # Chrome-like ClientHello padding extension (align handshake >= 512B + small jitter)
+    base_body_len = 2 + 32 + 1 + len(session_id) + 2 + len(ciphers) + 2 + 2 + len(exts)
+    target_hs_len = 512 + random.randint(0, 24)
+    pad_cnt = max(16, target_hs_len - (4 + base_body_len + 4))
     exts.extend(_encode_ext(0x0015, b"\x00" * pad_cnt))
 
     body = (
@@ -947,7 +1037,7 @@ def verify_client_hello_and_build_server_flight(
     token: str,
     replay_cache: Optional[ReplayCache] = None,
     padding_mode: str = "adaptive",
-    heartbeat_sec: int = 25,
+    heartbeat_sec: int = DEFAULT_HEARTBEAT_SEC,
     rotate_sec: int = 120,
 ) -> Optional[Tuple[bytes, SessionKeys]]:
     """Verify KSP-v2 ClientHello authentication and build ServerHello + CCS + HANDSHAKE_FIN.
@@ -1070,7 +1160,7 @@ def verify_server_hello_and_derive(
     state: ClientHandshakeState,
     sh_record: bytes,
     padding_mode: str = "adaptive",
-    heartbeat_sec: int = 25,
+    heartbeat_sec: int = DEFAULT_HEARTBEAT_SEC,
     rotate_sec: int = 120,
 ) -> SessionKeys:
     """Verify ServerHello HMAC proof and derive client-side SessionKeys."""

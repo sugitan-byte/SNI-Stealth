@@ -196,8 +196,8 @@ class KspMuxTransport:
         self._hb_base = max(5.0, float(keys.heartbeat_sec))
         self._rot_base = max(15.0, float(keys.rotate_sec))
         self._next_rot_delay = self._rot_base * random.uniform(0.85, 1.15)
-        self._next_hb_delay = self._hb_base * random.uniform(0.75, 1.25)
-        self._idle_timeout = max(90.0, self._hb_base * 4.0)
+        self._next_hb_delay = self._hb_base * random.uniform(0.70, 1.30)  # e.g. 10s +/- 3s
+        self._idle_timeout = max(60.0, self._hb_base * 5.0)
 
         tune_tcp_socket(writer)
 
@@ -325,7 +325,7 @@ class KspMuxTransport:
         """Background jittered heartbeat & key-rotation loop."""
         try:
             while not self._closed:
-                await asyncio.sleep(random.uniform(2.0, 4.0))
+                await asyncio.sleep(random.uniform(1.0, 2.0))
                 if self._closed:
                     break
                 now = time.monotonic()
@@ -339,7 +339,7 @@ class KspMuxTransport:
                     hb_payload = struct.pack(">Q", int(time.time() * 1000))
                     try:
                         await self.send_frame(FRAME_HEARTBEAT, 0, hb_payload, flags=0)
-                        self._next_hb_delay = self._hb_base * random.uniform(0.75, 1.25)
+                        self._next_hb_delay = self._hb_base * random.uniform(0.70, 1.30)
                     except Exception:
                         break
 

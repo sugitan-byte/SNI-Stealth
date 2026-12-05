@@ -15,6 +15,7 @@ import asyncio
 import base64
 import logging
 import os
+import random
 import signal
 import ssl
 import struct
@@ -27,6 +28,8 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from ksp_protocol import (
+    DEFAULT_HEARTBEAT_SEC,
+    DEFAULT_SNI,
     FRAME_HANDSHAKE_FIN,
     FRAMING_H2_JSON,
     FRAMING_TLS_RECORD,
@@ -62,15 +65,16 @@ LOGGER = logging.getLogger("ksp_v2.client")
 class ClientSettings:
     server_host: str = "127.0.0.1"
     server_port: int = 443
-    sni: str = "m.google.com"
+    sni: str = DEFAULT_SNI
     token: str = ""
     listen_host: str = "127.0.0.1"
     listen_port: int = 1080
     pool_size: int = 2
     framing_mode: str = FRAMING_H2_JSON
     padding_mode: str = "adaptive"
-    heartbeat_sec: int = 25
+    heartbeat_sec: int = DEFAULT_HEARTBEAT_SEC
     rotate_sec: int = 120
+    split_client_hello: bool = True
     use_cdn: bool = False
     cdn_host: str = ""
     cdn_port: int = 443
@@ -206,8 +210,17 @@ async def dial_ksp2_transport(cfg: ClientSettings, label: str = "ksp2") -> KspMu
             )
             await writer.drain()
         else:
-            writer.write(ch_bytes)
-            await writer.drain()
+            if cfg.split_client_hello and len(ch_bytes) > 1:
+                # Packet Splitting: transmit first byte (0x16) separately with TCP_NODELAY
+                # to defeat stateful DPI signature / SNI inspectors.
+                writer.write(ch_bytes[:1])
+                await writer.drain()
+                await asyncio.sleep(random.uniform(0.015, 0.045))
+                writer.write(ch_bytes[1:])
+                await writer.drain()
+            else:
+                writer.write(ch_bytes)
+                await writer.drain()
 
             sh_rec = await asyncio.wait_for(read_tls_record(reader), timeout=12.0)
             if sh_rec is None:
@@ -419,11 +432,15 @@ class StealthAsyncClient:
 
 
 def parse_args() -> ClientSettings:
-    p = argparse.ArgumentParser(description="KoKo Stealth v2 (KSP-v2) Asyncio Client")
+    p = argparse.ArgumentParser(description="Phantom-Tunnel (KSP-v2) Asyncio Client")
     p.add_argument("--server", required=True, help="VPS Stealth server host/IP")
     p.add_argument("--port", type=int, default=443, help="Server port (default 443)")
-    p.add_argument("--sni", default="m.google.com", help="Forced ClientHello SNI")
-    p.add_argument("--token", required=True, help="Shared secret token matching server")
+    p.add_argument("--sni", default=DEFAULT_SNI, help=f"Forced ClientHello SNI (default {DEFAULT_SNI})")
+    p.add_argument(
+        "--token",
+        default=os.environ.get("SECRET_KEY", ""),
+        help="Shared SECRET_KEY matching server (or set SECRET_KEY env var)",
+    )
     p.add_argument("--listen", default="127.0.0.1:1080", help="Local SOCKS5 bind host:port")
     p.add_argument("--pool-size", type=int, default=2)
     p.add_argument(
@@ -433,13 +450,20 @@ def parse_args() -> ClientSettings:
         help="Transport encapsulation mode (default h2_json for low-entropy DPI evasion)",
     )
     p.add_argument("--padding-mode", choices=list(PADDING_PROFILES.keys()), default="adaptive")
-    p.add_argument("--heartbeat-sec", type=int, default=25)
+    p.add_argument("--heartbeat-sec", type=int, default=DEFAULT_HEARTBEAT_SEC)
     p.add_argument("--rotate-sec", type=int, default=120)
+    p.add_argument(
+        "--no-split-hello",
+        action="store_true",
+        help="Disable 1-byte ClientHello TCP packet splitting (enabled by default)",
+    )
     p.add_argument("--cdn-host", default="", help="Optional CloudFront CDN domain")
     p.add_argument("--cdn-port", type=int, default=443)
     p.add_argument("--ws-path", default="/")
     p.add_argument("--log-level", default="INFO")
     args = p.parse_args()
+    if not args.token:
+        p.error("--token or SECRET_KEY environment variable is required")
 
     lhost, lport = args.listen.rsplit(":", 1) if ":" in args.listen else ("127.0.0.1", args.listen)
     return ClientSettings(
@@ -454,6 +478,7 @@ def parse_args() -> ClientSettings:
         padding_mode=args.padding_mode,
         heartbeat_sec=args.heartbeat_sec,
         rotate_sec=args.rotate_sec,
+        split_client_hello=not args.no_split_hello,
         use_cdn=bool(args.cdn_host),
         cdn_host=args.cdn_host,
         cdn_port=args.cdn_port,

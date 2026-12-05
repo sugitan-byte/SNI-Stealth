@@ -60,7 +60,7 @@ class ServerSettings:
     forward_port: int = 443
     forward_tls: str = "auto"      # "auto" | "true" | "false"
     padding_mode: str = "adaptive"
-    heartbeat_sec: int = 25
+    heartbeat_sec: int = 10
     rotate_sec: int = 120
     upstream_socks: str = ""       # Optional host:port if chaining to local Dante instead of direct
     log_level: str = "INFO"
@@ -726,6 +726,8 @@ def parse_args() -> ServerSettings:
         cfg.http_port = args.http_port
     if args.token is not None:
         cfg.token = args.token
+    elif not cfg.token and os.environ.get("SECRET_KEY"):
+        cfg.token = os.environ["SECRET_KEY"]
     if args.fallback is not None:
         cfg.fallback = args.fallback
     if args.forward_host is not None:
