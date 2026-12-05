@@ -877,6 +877,9 @@ if [ -f "$0" ] && grep -q "__KSP_V2_TAR_B64__" "$0" 2>/dev/null; then
 elif [ -f "$SCRIPT_DIR/install_v2.sh" ]; then
   cp -f "$SCRIPT_DIR/install_v2.sh" "$INSTALL_DIR/install_v2.sh"
   chmod +x "$INSTALL_DIR/install_v2.sh"
+else
+  curl -fsSL "https://raw.githubusercontent.com/sugitan-byte/SNI-Stealth/main/install_v2.sh" -o "$INSTALL_DIR/install_v2.sh" || true
+  [ -f "$INSTALL_DIR/install_v2.sh" ] && chmod +x "$INSTALL_DIR/install_v2.sh"
 fi
 
 cat > /usr/local/bin/kk-stealth <<EOF
