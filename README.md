@@ -22,6 +22,8 @@ Or non-interactive:
 sudo PORT=443 TOKEN=your-secret-token SNI=m.google.com PADDING_MODE=adaptive ROTATE_SEC=120 HEARTBEAT_SEC=25 bash install_v2.sh
 ```
 
+At completion (or anytime via `kk-stealth` / `kk-stealth link`), the installer prints a single **One-Click Admin Import String** (`kkstealth://...`) — paste it into **KK VPN Admin → Stealth → One-Click VPS Import** to auto-fill all server & KSP-v2 settings.
+
 Manage anytime via `kk-stealth`, logs via `journalctl -u kk-stealth-v2 -f`, and self-test with:
 ```bash
 python3 python/test_ksp_v2.py

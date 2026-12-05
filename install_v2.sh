@@ -61,6 +61,31 @@ getprop() {
   grep -E "^$1=" "$INSTALL_DIR/server.properties" 2>/dev/null | head -1 | cut -d= -f2-
 }
 
+build_oneclick_link() {
+  local host="$1" port="$2" tok="$3" sni="$4" pad="$5" rot="$6" hb="$7"
+  python3 - "$host" "$port" "$tok" "$sni" "$pad" "$rot" "$hb" <<'PY'
+import base64, json, sys
+h, p, t, sni, pm, rot, hb = sys.argv[1:8]
+payload = {
+    "v": "v2",
+    "h": h,
+    "p": int(p or 443),
+    "t": t,
+    "sni": sni or "m.google.com",
+    "fm": "h2_json",
+    "pm": pm or "adaptive",
+    "rot": int(rot or 120),
+    "hb": int(hb or 25),
+    "br": "socks5",
+    "tls": True,
+    "mux": True,
+    "cdn": False,
+}
+raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+print("kkstealth://" + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("="))
+PY
+}
+
 extract_embedded_python() {
   local target_dir="$1"
   mkdir -p "$target_dir"
@@ -603,26 +628,38 @@ manage() {
   while true; do
     local active; active="$(systemctl is-active "$SERVICE" 2>/dev/null || echo inactive)"
     local pubip; pubip="$(curl -fsS4 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}' || echo 'VPS_IP')"
+    local lport tok sni pm rs hb oneclick
+    lport="$(getprop listenPort)"; lport="${lport:-443}"
+    tok="$(getprop token)"
+    sni="$(getprop sniHint)"; sni="${sni:-m.google.com}"
+    pm="$(getprop paddingMode)"; pm="${pm:-adaptive}"
+    rs="$(getprop rotateSec)"; rs="${rs:-120}"
+    hb="$(getprop heartbeatSec)"; hb="${hb:-25}"
+    oneclick="$(build_oneclick_link "$pubip" "$lport" "$tok" "$sni" "$pm" "$rs" "$hb")"
 
     printf "\n${C_CYAN}============================================================${C_RESET}\n"
     printf "         ${C_BOLD}KK VPN Stealth v2 (KSP-v2) VPS Manager${C_RESET}\n"
     printf "${C_CYAN}============================================================${C_RESET}\n"
     printf "  Service Status   : %b\n" "$([ "$active" = "active" ] && printf "${C_GREEN}RUNNING (active)${C_RESET}" || printf "${C_RED}%s${C_RESET}" "$active")"
     printf "  Server IP        : %s\n" "$pubip"
-    printf "  Listen Port      : %s\n" "$(getprop listenPort)"
+    printf "  Listen Port      : %s\n" "$lport"
     printf "  CDN HTTP Port    : %s\n" "$(getprop httpPort)"
-    printf "  Auth Token       : %s\n" "$(getprop token)"
-    printf "  Padding Mode     : %s\n" "$(getprop paddingMode)"
+    printf "  Front SNI Hint   : %s\n" "$sni"
+    printf "  Auth Token       : %s\n" "$tok"
+    printf "  Padding Mode     : %s\n" "$pm"
     printf "  Wire Framing     : auto-negotiated per client (h2_json / tls_record)\n"
-    printf "  Key Rotate (sec) : %s\n" "$(getprop rotateSec)"
-    printf "  Heartbeat (sec)  : %s\n" "$(getprop heartbeatSec)"
+    printf "  Key Rotate (sec) : %s\n" "$rs"
+    printf "  Heartbeat (sec)  : %s\n" "$hb"
     printf "  Decoy Fallback   : %s (%s:%s)\n" "$(getprop fallback)" "$(getprop forwardHost)" "$(getprop forwardPort)"
+    printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
+    printf "  ${C_GREEN}One-Click Admin Import String:${C_RESET}\n\n%s\n\n" "$oneclick"
     printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
     printf "  1) Change Listen Port          6) Change Padding Mode\n"
     printf "  2) Change Auth Token           7) Change Key Rotate Interval\n"
     printf "  3) Change Decoy Host & Port    8) Change Heartbeat Interval\n"
     printf "  4) Change CloudFront HTTP Port 9) Run Protocol Self-Test\n"
-    printf "  5) View Live Logs              r) Restart Service   0) Exit\n"
+    printf "  5) View Live Logs              s) Change Front SNI Hint\n"
+    printf "  r) Restart Service             0) Exit\n"
     printf "${C_CYAN}------------------------------------------------------------${C_RESET}\n"
 
     local choice
@@ -676,6 +713,11 @@ manage() {
       9)
         "$INSTALL_DIR/venv/bin/python" "$INSTALL_DIR/python/test_ksp_v2.py"
         ;;
+      s|S)
+        local nsni; nsni="$(read_input "Front SNI Hint (eg: m.google.com)" "$(getprop sniHint)")"
+        setprop sniHint "$nsni"
+        info "Updated SNI hint (reflected in One-Click string)."
+        ;;
       r|R)
         systemctl restart "$SERVICE" && info "Service restarted: $(systemctl is-active "$SERVICE")"
         ;;
@@ -693,6 +735,20 @@ manage() {
 
 if [ "${1:-}" = "menu" ] || [ "${1:-}" = "--menu" ]; then
   manage
+  exit 0
+fi
+
+if [ "${1:-}" = "link" ] || [ "${1:-}" = "--link" ]; then
+  [ -f "$INSTALL_DIR/server.properties" ] || die "No server.properties at $INSTALL_DIR — run installer first."
+  PUBIP="$(curl -fsS4 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}' || echo 'VPS_IP')"
+  build_oneclick_link \
+    "$PUBIP" \
+    "$(getprop listenPort)" \
+    "$(getprop token)" \
+    "$(getprop sniHint)" \
+    "$(getprop paddingMode)" \
+    "$(getprop rotateSec)" \
+    "$(getprop heartbeatSec)"
   exit 0
 fi
 
@@ -744,7 +800,8 @@ if systemctl is-active --quiet sni-stealth 2>/dev/null; then
 fi
 
 mkdir -p "$INSTALL_DIR/python"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SELF_PATH="${BASH_SOURCE[0]:-${0:-install_v2.sh}}"
+SCRIPT_DIR="$(cd "$(dirname "$SELF_PATH")" 2>/dev/null && pwd || pwd)"
 if [ -f "$SCRIPT_DIR/python/stealth_server.py" ]; then
   log "Copying Python KSP-v2 modules from $SCRIPT_DIR/python ..."
   cp -f "$SCRIPT_DIR"/python/*.py "$INSTALL_DIR/python/"
@@ -771,6 +828,7 @@ forwardTls=auto
 paddingMode=${PADDING_MODE}
 heartbeatSec=${HEARTBEAT_SEC}
 rotateSec=${ROTATE_SEC}
+sniHint=${SNI_HINT}
 logLevel=INFO
 CFG
 chmod 600 "$INSTALL_DIR/server.properties"
@@ -823,6 +881,9 @@ fi
 
 cat > /usr/local/bin/kk-stealth <<EOF
 #!/usr/bin/env bash
+if [ "\$#" -gt 0 ]; then
+  exec sudo ${INSTALL_DIR}/install_v2.sh "\$@"
+fi
 exec sudo ${INSTALL_DIR}/install_v2.sh menu
 EOF
 chmod +x /usr/local/bin/kk-stealth
@@ -841,6 +902,7 @@ elif command -v firewall-cmd >/dev/null 2>&1; then
 fi
 
 STATE="$(systemctl is-active "$SERVICE" 2>/dev/null || echo unknown)"
+ONECLICK_LINK="$(build_oneclick_link "$PUBIP" "$PORT" "$TOKEN" "$SNI_HINT" "$PADDING_MODE" "$ROTATE_SEC" "$HEARTBEAT_SEC")"
 printf "\n${C_GREEN}====================================================================${C_RESET}\n"
 printf "  ${C_BOLD}KK VPN STEALTH v2 (KSP-v2) INSTALLED SUCCESSFULLY!${C_RESET}\n"
 printf "  Status: ${C_BOLD}%s${C_RESET}\n" "$STATE"
@@ -858,6 +920,9 @@ if [ "$HTTP_PORT" -gt 0 ] 2>/dev/null; then
   printf "  CloudFront HTTP Origin : ${C_CYAN}%s:%s${C_RESET}\n" "$PUBIP" "$HTTP_PORT"
 fi
 printf "${C_CYAN}--------------------------------------------------------------------${C_RESET}\n"
-printf "  Management Menu : ${C_CYAN}kk-stealth${C_RESET}\n"
+printf "  ${C_GREEN}ONE-CLICK ADMIN IMPORT STRING (Copy & Paste into KK VPN Admin):${C_RESET}\n\n"
+printf "%s\n\n" "$ONECLICK_LINK"
+printf "${C_CYAN}--------------------------------------------------------------------${C_RESET}\n"
+printf "  Management Menu : ${C_CYAN}kk-stealth${C_RESET}   |   Print Link: ${C_CYAN}kk-stealth link${C_RESET}\n"
 printf "  Live Logs       : ${C_CYAN}journalctl -u %s -f${C_RESET}\n" "$SERVICE"
 printf "${C_GREEN}====================================================================${C_RESET}\n\n"
