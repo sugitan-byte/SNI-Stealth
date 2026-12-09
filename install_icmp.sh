@@ -55,11 +55,11 @@ detect_ip() {
 }
 
 build_ptunnel_ng() {
-  if [[ -x "${PTUNNEL_BIN}" ]]; then
-    echo -e "${GREEN}[OK] ptunnel-ng already installed at ${PTUNNEL_BIN}${NC}"
+  if [[ -x "${PTUNNEL_BIN}" ]] && "${PTUNNEL_BIN}" -h 2>&1 | grep -q "256"; then
+    echo -e "${GREEN}[OK] Multi-connection ptunnel-ng (256 tunnels) already installed at ${PTUNNEL_BIN}${NC}"
     return
   fi
-  echo -e "${CYAN}[*] Installing build deps and compiling ptunnel-ng v${PTUNNEL_VER}...${NC}"
+  echo -e "${CYAN}[*] Installing build deps and compiling ptunnel-ng v${PTUNNEL_VER} (multi-connection 256 tunnels)...${NC}"
   if command -v apt-get >/dev/null 2>&1; then
     apt-get update -qq
     apt-get install -y -qq gcc make autoconf automake curl tar >/dev/null
@@ -74,13 +74,15 @@ build_ptunnel_ng() {
   tar -xzf "${tmpd}/ptunnel.tar.gz" -C "${tmpd}"
   (
     cd "${tmpd}/ptunnel-ng-${PTUNNEL_VER}"
+    # Raise default hard cap kMax_tunnels from 10 -> 256 for multi-user concurrency
+    sed -i 's/kMax_tunnels = 10,/kMax_tunnels = 256,/' src/pconfig.h
     ./autogen.sh >/dev/null 2>&1 || autoreconf -fi
     ./configure --disable-pcap >/dev/null
     make -j"$(nproc 2>/dev/null || echo 2)" >/dev/null
     install -m 0755 src/ptunnel-ng "${PTUNNEL_BIN}"
   )
   rm -rf "${tmpd}"
-  echo -e "${GREEN}[OK] Built ${PTUNNEL_BIN}${NC}"
+  echo -e "${GREEN}[OK] Built ${PTUNNEL_BIN} (max 256 concurrent tunnels)${NC}"
 }
 
 setup_tunnel_ssh_user() {
@@ -89,12 +91,15 @@ setup_tunnel_ssh_user() {
     useradd -M -s /usr/sbin/nologin "$u"
   fi
   echo "${u}:${p}" | chpasswd
-  # Ensure SSH allows TCP forwarding for dynamic SOCKS5 chaining
-  if grep -qE "^#?AllowTcpForwarding" /etc/ssh/sshd_config; then
-    sed -i 's/^#*AllowTcpForwarding.*/AllowTcpForwarding yes/' /etc/ssh/sshd_config
-  else
-    echo "AllowTcpForwarding yes" >> /etc/ssh/sshd_config
-  fi
+  # Ensure SSH allows high-concurrency TCP forwarding for multi-user dynamic SOCKS5 chaining
+  for kv in "AllowTcpForwarding yes" "MaxSessions 256" "MaxStartups 100:30:256" "ClientAliveInterval 30" "ClientAliveCountMax 3"; do
+    local k="${kv%% *}"
+    if grep -qE "^#?${k}[[:space:]]" /etc/ssh/sshd_config; then
+      sed -i "s|^#*${k}[[:space:]].*|${kv}|" /etc/ssh/sshd_config
+    else
+      echo "${kv}" >> /etc/ssh/sshd_config
+    fi
+  done
   systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
 }
 
@@ -125,7 +130,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${PTUNNEL_BIN} -P ${pt_pass} ${udp_flag} -v 3
+ExecStart=${PTUNNEL_BIN} -P ${pt_pass} -c 256 ${udp_flag} -v 3
 Restart=always
 RestartSec=2
 LimitNOFILE=65535
