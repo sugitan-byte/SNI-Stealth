@@ -79,7 +79,6 @@ install_quic() {
 install_naive() {
   local sc
   sc="$(fetch_script install_naive.sh "${BASE_RAW_STEALTH}/install_naive.sh")"
-  shift || true
   bash "${sc}" "$@"
 }
 
