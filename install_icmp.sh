@@ -142,7 +142,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${PTUNNEL_BIN} -P ${pt_pass} -c 256 ${udp_flag} -v 3
+ExecStart=/usr/bin/stdbuf -oL -eL ${PTUNNEL_BIN} -P ${pt_pass} -c 256 ${udp_flag} -v 3
 Restart=always
 RestartSec=2
 LimitNOFILE=65535
