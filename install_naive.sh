@@ -88,13 +88,17 @@ build_caddy_naive() {
 
 write_caddyfile() {
   local domain="$1" email="$2" port="$3" user="$4" pass="$5" decoy="$6"
+  local site_addr="https://${domain}"
+  if [[ "${port}" != "443" ]]; then
+    site_addr="https://${domain}:${port}"
+  fi
   cat >"${CADDYFILE}" <<EOF
 {
   order forward_proxy before file_server
   admin off
   email ${email}
 }
-:${port}, ${domain}:${port} {
+${site_addr} {
   tls ${email}
   forward_proxy {
     basic_auth ${user} ${pass}
@@ -170,13 +174,17 @@ NAIVE_USER="${NAIVE_USER}"
 NAIVE_PASS="${NAIVE_PASS}"
 NAIVE_DECOY="${NAIVE_DECOY}"
 EOF
+  local site_addr="https://${NAIVE_DOMAIN}"
+  if [[ "${NAIVE_PORT}" != "443" ]]; then
+    site_addr="https://${NAIVE_DOMAIN}:${NAIVE_PORT}"
+  fi
   cat >"$CADDYFILE" <<EOF
 {
   order forward_proxy before file_server
   admin off
   email ${NAIVE_EMAIL}
 }
-:${NAIVE_PORT}, ${NAIVE_DOMAIN}:${NAIVE_PORT} {
+${site_addr} {
   tls ${NAIVE_EMAIL}
   forward_proxy {
     basic_auth ${NAIVE_USER} ${NAIVE_PASS}
