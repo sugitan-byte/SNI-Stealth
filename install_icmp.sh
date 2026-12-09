@@ -91,22 +91,34 @@ setup_tunnel_ssh_user() {
     useradd -M -s /usr/sbin/nologin "$u"
   fi
   echo "${u}:${p}" | chpasswd
-  # Ensure SSH allows high-concurrency TCP forwarding for multi-user dynamic SOCKS5 chaining
-  for kv in "AllowTcpForwarding yes" "MaxSessions 256" "MaxStartups 100:30:256" "ClientAliveInterval 30" "ClientAliveCountMax 3"; do
-    local k="${kv%% *}"
-    if grep -qE "^#?${k}[[:space:]]" /etc/ssh/sshd_config; then
-      sed -i "s|^#*${k}[[:space:]].*|${kv}|" /etc/ssh/sshd_config
-    else
-      echo "${kv}" >> /etc/ssh/sshd_config
-    fi
-  done
+  # Ensure RSA host key exists for Android Trilead SSH2 client (ssh-rsa)
+  if [[ ! -f /etc/ssh/ssh_host_rsa_key ]]; then
+    ssh-keygen -t rsa -b 2048 -f /etc/ssh/ssh_host_rsa_key -N "" >/dev/null
+  fi
+  # Drop-in config works cleanly on OpenSSH 8/9/10+ (Ubuntu 22/24/25+)
+  mkdir -p /etc/ssh/sshd_config.d
+  cat > /etc/ssh/sshd_config.d/99-kk-icmp.conf <<EOF
+AllowTcpForwarding yes
+MaxSessions 256
+MaxStartups 100:30:256
+ClientAliveInterval 30
+ClientAliveCountMax 3
+KexAlgorithms +diffie-hellman-group-exchange-sha256
+HostKeyAlgorithms +ssh-rsa
+MACs +hmac-sha1
+Ciphers +aes256-ctr,aes128-ctr
+Match User ${u}
+    PasswordAuthentication yes
+    AllowTcpForwarding yes
+    PermitOpen any
+EOF
   systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || true
 }
 
 configure_icmp_kernel_and_fw() {
-  # Ensure kernel does not drop ICMP Echo Requests
-  sysctl -w net.ipv4.icmp_echo_ignore_all=0 >/dev/null 2>&1 || true
-  echo "net.ipv4.icmp_echo_ignore_all=0" >/etc/sysctl.d/99-kk-icmp.conf
+  # Silence OS kernel auto-ping replies so ptunnel-ng owns ICMP Echo Replies cleanly
+  sysctl -w net.ipv4.icmp_echo_ignore_all=1 >/dev/null 2>&1 || true
+  echo "net.ipv4.icmp_echo_ignore_all=1" >/etc/sysctl.d/99-kk-icmp.conf
   if command -v iptables >/dev/null 2>&1; then
     iptables -C INPUT -p icmp --icmp-type echo-request -j ACCEPT 2>/dev/null || \
       iptables -I INPUT -p icmp --icmp-type echo-request -j ACCEPT 2>/dev/null || true

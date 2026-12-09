@@ -137,6 +137,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=HOME=/root
 ExecStart=${APP_DIR}/caddy run --config ${CADDYFILE} --adapter caddyfile
 ExecReload=${APP_DIR}/caddy reload --config ${CADDYFILE} --adapter caddyfile
 Restart=always
