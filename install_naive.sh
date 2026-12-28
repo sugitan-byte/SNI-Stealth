@@ -126,6 +126,11 @@ open_firewall() {
     firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1 || true
     firewall-cmd --reload >/dev/null 2>&1 || true
   fi
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
+    iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true
+    iptables -C INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p udp --dport "${port}" -j ACCEPT 2>/dev/null || true
+  fi
 }
 
 write_systemd() {

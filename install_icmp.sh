@@ -10,6 +10,8 @@ CONF_DIR="/etc/kk-icmp"
 CONF_FILE="${CONF_DIR}/icmp.env"
 SVC_NAME="kk-icmp-ptunnel"
 SVC_FILE="/etc/systemd/system/${SVC_NAME}.service"
+SVC_UDP_NAME="kk-icmp-ptunnel-udp"
+SVC_UDP_FILE="/etc/systemd/system/${SVC_UDP_NAME}.service"
 CLI_BIN="/usr/local/bin/kk-icmp"
 PTUNNEL_BIN="/usr/local/bin/ptunnel-ng"
 PTUNNEL_VER="1.43"
@@ -118,31 +120,59 @@ EOF
 configure_icmp_kernel_and_fw() {
   # Silence OS kernel auto-ping replies so ptunnel-ng owns ICMP Echo Replies cleanly
   sysctl -w net.ipv4.icmp_echo_ignore_all=1 >/dev/null 2>&1 || true
-  echo "net.ipv4.icmp_echo_ignore_all=1" >/etc/sysctl.d/99-kk-icmp.conf
-  if command -v iptables >/dev/null 2>&1; then
-    iptables -C INPUT -p icmp --icmp-type echo-request -j ACCEPT 2>/dev/null || \
-      iptables -I INPUT -p icmp --icmp-type echo-request -j ACCEPT 2>/dev/null || true
-    if [[ "$UDP_MODE" -eq 1 ]]; then
-      iptables -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || \
-        iptables -I INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || true
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+  cat >/etc/sysctl.d/99-kk-icmp.conf <<'SYS_ICMP'
+net.ipv4.icmp_echo_ignore_all=1
+net.ipv4.ip_forward=1
+SYS_ICMP
+
+  # Free 0.0.0.0:53 if systemd-resolved stub listener is holding 127.0.0.53:53
+  # so ptunnel-ng --udp fallback can listen on UDP/53 cleanly for CGNAT/firewall clients.
+  if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+    mkdir -p /etc/systemd/resolved.conf.d
+    cat >/etc/systemd/resolved.conf.d/99-kk-icmp-udp53.conf <<'RES_EOF'
+[Resolve]
+DNSStubListener=no
+RES_EOF
+    if [[ -f /run/systemd/resolve/resolv.conf ]]; then
+      ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf 2>/dev/null || true
     fi
+    systemctl restart systemd-resolved 2>/dev/null || true
+  fi
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    ufw allow 53/udp >/dev/null 2>&1 || true
+    ufw allow 22/tcp >/dev/null 2>&1 || true
+  fi
+  if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-protocol=icmp >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port=53/udp >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port=22/tcp >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -C INPUT -p icmp -j ACCEPT 2>/dev/null || \
+      iptables -I INPUT 1 -p icmp -j ACCEPT 2>/dev/null || true
+    iptables -C OUTPUT -p icmp -j ACCEPT 2>/dev/null || \
+      iptables -I OUTPUT 1 -p icmp -j ACCEPT 2>/dev/null || true
+    iptables -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || \
+      iptables -I INPUT 1 -p udp --dport 53 -j ACCEPT 2>/dev/null || true
+    iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null || \
+      iptables -I INPUT 1 -p tcp --dport 22 -j ACCEPT 2>/dev/null || true
   fi
 }
 
 write_systemd() {
-  local pt_pass="$1" udp_flag=""
-  if [[ "$UDP_MODE" -eq 1 ]]; then
-    udp_flag="--udp"
-  fi
+  local pt_pass="$1"
   cat >"${SVC_FILE}" <<EOF
 [Unit]
-Description=KoKo ICMP Tunnel Server (ptunnel-ng)
+Description=KoKo ICMP Tunnel Server (ptunnel-ng raw ICMP)
 After=network-online.target ssh.service sshd.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/stdbuf -oL -eL ${PTUNNEL_BIN} -P ${pt_pass} -c 256 ${udp_flag} -v 3
+ExecStart=/usr/bin/stdbuf -oL -eL ${PTUNNEL_BIN} -P ${pt_pass} -c 256 -v 3
 Restart=always
 RestartSec=2
 LimitNOFILE=65535
@@ -150,9 +180,37 @@ LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target
 EOF
+
+  # Companion UDP/53 ptunnel-ng listener so non-root Android kernels or carriers/cloud
+  # firewalls that filter ICMP Echo connect seamlessly via --udp fallback!
+  cat >"${SVC_UDP_FILE}" <<EOF
+[Unit]
+Description=KoKo ICMP Tunnel Server (ptunnel-ng UDP/53 fallback)
+After=network-online.target ssh.service sshd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/stdbuf -oL -eL ${PTUNNEL_BIN} -P ${pt_pass} -c 256 --udp -v 3
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
   systemctl daemon-reload
   systemctl enable "${SVC_NAME}" >/dev/null 2>&1 || true
   systemctl restart "${SVC_NAME}"
+  # Only bind UDP :53 ptunnel-ng fallback if kk-dnstt (DNS Tunnel) is NOT owning UDP :53
+  if systemctl is-active --quiet kk-dnstt 2>/dev/null || systemctl is-enabled --quiet kk-dnstt 2>/dev/null; then
+    systemctl stop "${SVC_UDP_NAME}" >/dev/null 2>&1 || true
+    systemctl disable "${SVC_UDP_NAME}" >/dev/null 2>&1 || true
+  else
+    systemctl enable "${SVC_UDP_NAME}" >/dev/null 2>&1 || true
+    systemctl restart "${SVC_UDP_NAME}" || true
+  fi
 }
 
 install_cli() {
@@ -161,6 +219,7 @@ install_cli() {
 set -euo pipefail
 CONF_FILE="/etc/kk-icmp/icmp.env"
 SVC_NAME="kk-icmp-ptunnel"
+SVC_UDP_NAME="kk-icmp-ptunnel-udp"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
 # shellcheck disable=SC1090
@@ -191,9 +250,9 @@ print_link() {
 
 case "${1:-menu}" in
   link) print_link; exit 0 ;;
-  status) systemctl status "$SVC_NAME" --no-pager; exit 0 ;;
-  logs) journalctl -u "$SVC_NAME" -n 60 --no-pager; exit 0 ;;
-  restart) systemctl restart "$SVC_NAME"; echo -e "${GREEN}Restarted ${SVC_NAME}${NC}"; exit 0 ;;
+  status) systemctl status "$SVC_NAME" "$SVC_UDP_NAME" --no-pager; exit 0 ;;
+  logs) journalctl -u "$SVC_NAME" -u "$SVC_UDP_NAME" -n 60 --no-pager; exit 0 ;;
+  restart) systemctl restart "$SVC_NAME" "$SVC_UDP_NAME"; echo -e "${GREEN}Restarted ${SVC_NAME} & ${SVC_UDP_NAME}${NC}"; exit 0 ;;
 esac
 
 while true; do
@@ -207,11 +266,11 @@ while true; do
   read -rp "Select [0-4]: " ch
   case "$ch" in
     1) print_link ;;
-    2) systemctl status "$SVC_NAME" --no-pager || true; journalctl -u "$SVC_NAME" -n 25 --no-pager || true ;;
-    3) systemctl restart "$SVC_NAME"; echo -e "${GREEN}Restarted.${NC}" ;;
+    2) systemctl status "$SVC_NAME" "$SVC_UDP_NAME" --no-pager || true; journalctl -u "$SVC_NAME" -u "$SVC_UDP_NAME" -n 25 --no-pager || true ;;
+    3) systemctl restart "$SVC_NAME" "$SVC_UDP_NAME"; echo -e "${GREEN}Restarted.${NC}" ;;
     4)
-      systemctl disable --now "$SVC_NAME" >/dev/null 2>&1 || true
-      rm -rf /etc/kk-icmp "/etc/systemd/system/${SVC_NAME}.service" /usr/local/bin/kk-icmp /usr/local/bin/ptunnel-ng /etc/sysctl.d/99-kk-icmp.conf
+      systemctl disable --now "$SVC_NAME" "$SVC_UDP_NAME" >/dev/null 2>&1 || true
+      rm -rf /etc/kk-icmp "/etc/systemd/system/${SVC_NAME}.service" "/etc/systemd/system/${SVC_UDP_NAME}.service" /usr/local/bin/kk-icmp /usr/local/bin/ptunnel-ng /etc/sysctl.d/99-kk-icmp.conf /etc/systemd/resolved.conf.d/99-kk-icmp-udp53.conf
       systemctl daemon-reload
       echo -e "${GREEN}ICMP Tunnel uninstalled.${NC}"; exit 0 ;;
     0) exit 0 ;;
@@ -227,11 +286,16 @@ main() {
   echo -e "${CYAN}${BOLD}====================================================${NC}"
 
   mkdir -p "${CONF_DIR}"
-  local host="${HOST_ARG:-$(detect_ip)}"
-  local pt_pass="${PT_PASS_ARG:-$(openssl rand -hex 12 2>/dev/null || head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
-  local ssh_user="${SSH_USER_ARG}"
-  local ssh_pass="${SSH_PASS_ARG:-$(openssl rand -hex 12 2>/dev/null || head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
-  local ssh_port="${SSH_PORT_ARG}"
+  # Preserve existing credentials on re-run unless explicitly passed via flags
+  if [[ -f "${CONF_FILE}" ]]; then
+    # shellcheck disable=SC1090
+    source "${CONF_FILE}" 2>/dev/null || true
+  fi
+  local host="${HOST_ARG:-${ICMP_HOST:-$(detect_ip)}}"
+  local pt_pass="${PT_PASS_ARG:-${ICMP_PT_PASS:-$(openssl rand -hex 12 2>/dev/null || head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')}}"
+  local ssh_user="${SSH_USER_ARG:-${ICMP_SSH_USER:-icmptunnel}}"
+  local ssh_pass="${SSH_PASS_ARG:-${ICMP_SSH_PASS:-$(openssl rand -hex 12 2>/dev/null || head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')}}"
+  local ssh_port="${SSH_PORT_ARG:-${ICMP_SSH_PORT:-22}}"
 
   if [[ "$NON_INTERACTIVE" -eq 0 && -t 0 ]]; then
     read -rp "Public VPS IP/Host [${host}]: " in_h; host="${in_h:-$host}"
@@ -245,8 +309,7 @@ main() {
   setup_tunnel_ssh_user "${ssh_user}" "${ssh_pass}"
   configure_icmp_kernel_and_fw
 
-  local udp_fb="false"
-  [[ "$UDP_MODE" -eq 1 ]] && udp_fb="true"
+  local udp_fb="true"
 
   cat >"${CONF_FILE}" <<EOF
 ICMP_HOST="${host}"
