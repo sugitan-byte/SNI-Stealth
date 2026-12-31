@@ -875,14 +875,25 @@ def apply_protocol_config(proto_id, cfg_data):
 
     try:
         if proto_id == "online":
-            max_u = int(clean_val(cfg_data.get("max_users", "200")))
-            port = int(clean_val(cfg_data.get("online_port", "8089")))
+            cur = read_kv(ONLINE_ENV_PATH)
+            max_u = int(clean_val(cfg_data.get("max_users") or cur.get("MAX_USERS", "200")))
+            port = int(clean_val(cfg_data.get("online_port") or cfg_data.get("port") or cur.get("ONLINE_PORT", "8089")))
             if not (1 <= max_u <= 10000) or not (1024 <= port <= 65535):
                 return False, "Max users must be 1..10000 and port 1024..65535"
             update_kv_file(ONLINE_ENV_PATH, {"ONLINE_PORT": port, "MAX_USERS": max_u})
+            # Scale OpenSSH tunnel limits to match the configured user limit
+            if os.path.isdir("/etc/ssh/sshd_config.d"):
+                try:
+                    ssh_cap = max(100, min(max_u, 2000))
+                    with open("/etc/ssh/sshd_config.d/99-kk-vpn-limits.conf", "w", encoding="utf-8") as sf:
+                        sf.write(f"MaxStartups {ssh_cap}:30:{ssh_cap + 50}\nMaxSessions {ssh_cap}\n")
+                    subprocess.run(["systemctl", "reload", "ssh"], timeout=10, check=False)
+                    subprocess.run(["systemctl", "reload", "sshd"], timeout=10, check=False)
+                except Exception:
+                    pass
             subprocess.run(["systemctl", "restart", "kk-online-stats"], timeout=15, check=False)
             run_firewall_fix()
-            return True, f"Online counter updated (Max {max_u} users, port {port})"
+            return True, f"Online user limit set to {max_u} (port {port})"
 
         if proto_id == "stealth":
             path = "/opt/kk-stealth-v2/server.properties"

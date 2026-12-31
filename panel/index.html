@@ -424,8 +424,8 @@
       text-overflow: ellipsis;
     }
     .limit-btn {
-      background: rgba(52, 211, 153, 0.12);
-      border: 1px solid rgba(52, 211, 153, 0.28);
+      background: rgba(52, 211, 153, 0.14);
+      border: 1px solid rgba(52, 211, 153, 0.34);
       color: #6ee7b7;
       border-radius: 7px;
       padding: 2px 8px;
@@ -433,7 +433,31 @@
       font-weight: 600;
       cursor: pointer;
     }
-    .limit-btn:hover { background: rgba(52, 211, 153, 0.22); }
+    .limit-btn:hover { background: rgba(52, 211, 153, 0.24); }
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .preset-chip {
+      min-height: 44px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.1s ease;
+    }
+    .preset-chip:hover { border-color: var(--border-hover); background: var(--surface-3); }
+    .preset-chip:active { transform: scale(0.97); }
+    .preset-chip.active {
+      background: rgba(52, 211, 153, 0.18);
+      border-color: rgba(52, 211, 153, 0.55);
+      color: #6ee7b7;
+    }
 
     /* ── Charts & Online Usage Breakdown Row ── */
     .analytics-grid {
@@ -934,7 +958,7 @@
       .gauge-label .desktop-only-meta { display: none; }
       .gauge-value { font-size: 18px; margin: 5px 0 0; }
       .gauge-sub { font-size: 12px; }
-      .limit-btn { display: none; }
+      .limit-btn { padding: 3px 8px; font-size: 11px; }
 
       .net-stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
       .chart-box { height: 132px; }
@@ -1240,7 +1264,10 @@
               <h2 class="card-title">Online User Usage</h2>
               <p class="card-subtitle">Live clients across all 6 protocols</p>
             </div>
-            <button id="btnCopyOnlineUrl" type="button" class="btn btn-sm">Copy Note URL</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btnSetUserLimitCard" type="button" class="btn btn-emerald btn-sm">Set Limit</button>
+              <button id="btnCopyOnlineUrl" type="button" class="btn btn-sm">Copy Note URL</button>
+            </div>
           </div>
 
           <div class="chart-meta-bar">
@@ -1367,7 +1394,7 @@
             </span>
             <span>
               <div class="tool-row-title">Online User Capacity Limit</div>
-              <div class="tool-row-sub">Configure Server Note max users (default 200)</div>
+              <div class="tool-row-sub" id="toolMaxUsersSub">Current: 200 users · Set 100 / 200 / 300+</div>
             </span>
           </span>
           <svg class="tool-chevron" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
@@ -1849,6 +1876,10 @@
         ? 'At full capacity'
         : `${u.max_users - u.online} slots free`;
       document.getElementById('bunnyMaxUsers').textContent = u.max_users;
+      const toolSub = document.getElementById('toolMaxUsersSub');
+      if (toolSub) toolSub.textContent = `Current: ${u.max_users} users · Set 100 / 200 / 300+`;
+      cachedOnlineService.max_users = u.max_users;
+      if (u.online_port) cachedOnlineService.port = String(u.online_port);
       if (u.online_url) cachedLinks.online_url = u.online_url;
 
       // Network counters
@@ -2034,11 +2065,26 @@
       let fields = [];
 
       if (protoId === 'online') {
-        title.textContent = 'Online User Counter Settings';
-        fields = [
-          { name: 'max_users', label: 'Max Users Limit (Default 200)', type: 'number', val: cachedOnlineService.max_users || 200 },
-          { name: 'port', label: 'HTTP Endpoint Port (Default 8089)', type: 'number', val: cachedOnlineService.port || 8089 },
-        ];
+        title.textContent = 'Online User Limit';
+        const curMax = Number(cachedOnlineService.max_users || 200);
+        const curPort = cachedOnlineService.port || 8089;
+        const presets = [50, 100, 200, 300, 500, 1000];
+        form.innerHTML = `
+          <div style="font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--muted);margin-bottom:8px;">Quick Presets</div>
+          <div class="preset-grid" role="group" aria-label="Online user limit presets">
+            ${presets.map(n => `<button type="button" class="preset-chip tnum${n === curMax ? ' active' : ''}" data-preset="${n}" onclick="selectUserLimitPreset(${n})">${n} Users</button>`).join('')}
+          </div>
+          <div class="field">
+            <label for="cfg_max_users">Custom Max Users Limit (1 – 10000)</label>
+            <input id="cfg_max_users" name="max_users" type="number" min="1" max="10000" value="${curMax}" oninput="syncUserLimitPresetHighlight(this.value)" />
+          </div>
+          <div class="field">
+            <label for="cfg_online_port">HTTP Endpoint Port (Default 8089)</label>
+            <input id="cfg_online_port" name="online_port" type="number" min="1024" max="65535" value="${esc(curPort)}" />
+          </div>
+        `;
+        openDialog('configDialog');
+        return;
       } else {
         const p = cachedProtocols.find(x => x.id === protoId);
         if (!p) return;
@@ -2199,7 +2245,21 @@
     document.getElementById('btnRefreshLogs').addEventListener('click', () => loadLogs(document.getElementById('logServiceSelect').value));
     document.getElementById('btnOpenLogsGeneral').addEventListener('click', () => openLogsModal('naive'));
 
+    window.selectUserLimitPreset = (n) => {
+      const inp = document.getElementById('cfg_max_users');
+      if (inp) inp.value = String(n);
+      syncUserLimitPresetHighlight(n);
+    };
+
+    window.syncUserLimitPresetHighlight = (val) => {
+      const num = Number(val);
+      document.querySelectorAll('.preset-chip').forEach((btn) => {
+        btn.classList.toggle('active', Number(btn.dataset.preset) === num);
+      });
+    };
+
     document.getElementById('btnEditMaxUsers').addEventListener('click', () => openConfigModal('online'));
+    document.getElementById('btnSetUserLimitCard').addEventListener('click', () => openConfigModal('online'));
     document.getElementById('btnCopyBunnyTop').addEventListener('click', () => copyText(cachedLinks.bunny, 'Copied bunny:// bundle!'));
     document.getElementById('btnCopyBunnyMobile').addEventListener('click', () => copyText(cachedLinks.bunny, 'Copied bunny:// bundle!'));
     document.getElementById('btnCopyBunnyMain').addEventListener('click', () => copyText(cachedLinks.bunny, 'Copied bunny:// bundle!'));
